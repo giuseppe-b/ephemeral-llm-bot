@@ -1,0 +1,156 @@
+<!doctype html>
+<!--
+  Test del Worker nel browser, con Telegram, RunPod e KV finti.
+  Avvia dalla cartella del progetto:  python -m http.server 8095
+  e apri http://127.0.0.1:8095/tests/worker_test.html
+-->
+<meta charset="utf-8">
+<title>Test Worker</title>
+<style>body{font:14px monospace;background:#111;color:#ddd;padding:20px}.ok{color:#9e6}.ko{color:#f76}</style>
+<pre id="out"></pre>
+<script type="module">
+import worker, { _test } from "../worker/worker.js";
+
+const out = document.getElementById("out");
+const results = [];
+function check(name, cond, extra = "") {
+  results.push({ name, ok: !!cond });
+  out.innerHTML += `<span class="${cond ? "ok" : "ko"}">${cond ? "✔" : "✘"} ${name}</span> ${extra}\n`;
+}
+
+// ---------- finti servizi ----------
+let tgCalls, pods, nextMsg, kv, podStatusReply, createAttempts;
+function reset() {
+  tgCalls = []; pods = {}; nextMsg = 100; kv = new Map(); createAttempts = [];
+  podStatusReply = { state: "loading", claimed: false };
+}
+const KV = {
+  get: async (k, type) => (kv.has(k) ? (type === "json" ? JSON.parse(kv.get(k)) : kv.get(k)) : null),
+  put: async (k, v) => { kv.set(k, v); },
+  delete: async (k) => { kv.delete(k); },
+};
+const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status });
+
+globalThis.fetch = async (url, init = {}) => {
+  url = String(url);
+  const method = init.method || "GET";
+  const body = init.body ? JSON.parse(init.body) : null;
+  if (url.startsWith("https://api.telegram.org/")) {
+    const m = url.split("/").pop();
+    tgCalls.push({ method: m, body });
+    return json({ ok: true, result: { message_id: nextMsg++ } });
+  }
+  if (url.includes(".proxy.runpod.net/status")) return json(podStatusReply);
+  const path = url.replace("https://api.runpod.io/v2", "");
+  if (path === "/catalog/datacenters") return json([{ id: "EU-CZ-1", region: "EU" }, { id: "EU-RO-1", region: "EUROPE" }, { id: "US-TX-1", region: "US" }]);
+  if (path.startsWith("/catalog/gpus")) return json({ gpus: [
+    { id: "RTX 4000", memory: 20, secure: true, price: { secure: 0.2 }, dataCenters: [{ id: "EU-CZ-1", availability: "HIGH" }] },
+    { id: "RTX 3090", memory: 24, secure: true, price: { secure: 0.5 }, dataCenters: [{ id: "EU-CZ-1", availability: "HIGH" }, { id: "US-TX-1", availability: "HIGH" }] },
+    { id: "RTX A5000", memory: 24, secure: true, price: { secure: 0.6 }, dataCenters: [{ id: "EU-RO-1", availability: "LOW" }] },
+    { id: "H100", memory: 80, secure: true, price: { secure: 3.0 }, dataCenters: [{ id: "US-TX-1", availability: "HIGH" }] },
+  ] });
+  if (path === "/pods" && method === "POST") {
+    createAttempts.push(body);
+    if (body.gpu.id === "RTX 3090") return new Response("There are no longer any instances available", { status: 400 });
+    const id = `pod${createAttempts.length}`;
+    pods[id] = { id, name: body.name, status: "RUNNING", env: body.env };
+    return json({ id });
+  }
+  if (path === "/pods") return json(Object.values(pods));
+  const m = path.match(/^\/pods\/([^/]+)$/);
+  if (m) {
+    const pod = pods[m[1]];
+    if (method === "DELETE") { if (pod) pod.status = "TERMINATED"; return json({}); }
+    return pod ? json(pod) : new Response("", { status: 404 });
+  }
+  return new Response("non mockato: " + url, { status: 500 });
+};
+
+const ME = 4242;
+const baseEnv = {
+  STATE: KV, TELEGRAM_BOT_TOKEN: "t", TELEGRAM_WEBHOOK_SECRET: "hook", TELEGRAM_USER_ID: String(ME),
+  RUNPOD_API_KEY: "r", WEB_URL: "https://example.github.io/ephemeral-llm-bot/",
+  SERVER_URL: "https://raw.example/server.py", SERVER_SHA256: "abc", MIN_VRAM_GB: "24",
+  IDLE_MINUTES: "20", MAX_HOURS: "4",
+};
+const msg = (text, from = ME) => ({ update_id: 1, message: { message_id: 1, text, from: { id: from }, chat: { id: from, type: "private" } } });
+const send = (text, from, env = baseEnv) => _test.onUpdate(msg(text, from), env);
+
+// ---------- test ----------
+reset();
+{
+  const waits = [];
+  const ctx = { waitUntil: (p) => waits.push(p) };
+  const bad = await worker.fetch(new Request("https://w/", { method: "POST", body: "{}", headers: { "X-Telegram-Bot-Api-Secret-Token": "sbagliato" } }), baseEnv, ctx);
+  check("webhook senza segreto giusto → 403", bad.status === 403 && waits.length === 0);
+  const good = await worker.fetch(new Request("https://w/", { method: "POST", body: JSON.stringify(msg("/help")), headers: { "X-Telegram-Bot-Api-Secret-Token": "hook" } }), baseEnv, ctx);
+  await Promise.all(waits);
+  check("webhook con segreto giusto → 200 e risposta", good.status === 200 && tgCalls.length === 1);
+}
+
+reset();
+await send("/start", 999);
+check("un estraneo viene ignorato in silenzio", tgCalls.length === 0 && createAttempts.length === 0);
+
+reset();
+await send("/start", 999, { ...baseEnv, TELEGRAM_USER_ID: "" });
+check("senza TELEGRAM_USER_ID il bot dice l'ID e non crea pod", tgCalls.length === 1 && tgCalls[0].body.text.includes("999") && createAttempts.length === 0);
+
+reset();
+await send("/start");
+const session = await KV.get("session", "json");
+const edit = tgCalls.find((c) => c.method === "editMessageText");
+const url = edit?.body.reply_markup?.inline_keyboard[0][0].url || "";
+const frag = new URLSearchParams(url.split("#")[1]);
+check("salta la GPU con poca VRAM e quelle fuori UE", createAttempts[0]?.gpu.id === "RTX 3090" && createAttempts[0].dataCenterIds.join() === "EU-CZ-1");
+check("se la più economica è esaurita passa alla successiva", createAttempts.length === 2 && createAttempts[1].gpu.id === "RTX A5000");
+check("sessione salvata in KV", session?.podId === "pod2" && session.price === 0.6);
+check("link con host del pod e segreto nel #", url.startsWith(baseEnv.WEB_URL + "#") && frag.get("h") === "pod2-8000.proxy.runpod.net" && frag.get("k")?.length === 43);
+check("il pod riceve lo stesso segreto del link", pods.pod2.env.SESSION_SECRET === frag.get("k"));
+check("origine consentita = origine della pagina", pods.pod2.env.ALLOWED_ORIGIN === "https://example.github.io");
+check("il segreto non compare nel testo del messaggio", !edit.body.text.includes(frag.get("k")));
+check("script di avvio verifica l'impronta SHA-256", _test.BOOT.includes("SERVER_SHA256") && createAttempts[1].cmd[0] === _test.BOOT);
+
+tgCalls = [];
+await send("/start");
+check("secondo /start non crea un altro pod", createAttempts.length === 2 && tgCalls[0].body.text.includes("già una sessione"));
+
+tgCalls = [];
+await send("/status");
+check("/status mostra stato e costo", tgCalls[0].body.text.includes("in caricamento") && tgCalls[0].body.text.includes("costo stimato"));
+
+tgCalls = [];
+await _test.watchdog(baseEnv);
+check("watchdog: pod sano → non fa nulla", tgCalls.length === 0 && pods.pod2.status === "RUNNING");
+
+pods.pod2.status = "EXITED";   // autodistruzione riuscita solo a metà (stop)
+await _test.watchdog(baseEnv);
+check("watchdog: pod fermo → lo elimina, avvisa, cancella il link", pods.pod2.status === "TERMINATED"
+  && tgCalls.some((c) => c.method === "deleteMessage" && c.body.message_id === session.linkMsgId)
+  && tgCalls.some((c) => c.method === "sendMessage" && c.body.text.includes("inattività"))
+  && !kv.has("session"));
+
+reset();
+await send("/start");
+tgCalls = [];
+await send("/stop");
+check("/stop elimina il pod e cancella il messaggio col link", pods.pod2.status === "TERMINATED"
+  && tgCalls.some((c) => c.method === "deleteMessage") && tgCalls.some((c) => c.body.text?.includes("distrutto")) && !kv.has("session"));
+
+tgCalls = [];
+await send("/stop");
+check("/stop senza pod → 'Nessun pod attivo'", tgCalls[0].body.text.includes("Nessun pod"));
+
+reset();
+await send("/start");
+const s = await KV.get("session", "json");
+s.startedAt -= 5 * 3600000;
+await KV.put("session", JSON.stringify(s));
+tgCalls = [];
+await _test.watchdog(baseEnv);
+check("watchdog: oltre MAX_HOURS → distrugge", pods.pod2.status === "TERMINATED" && tgCalls.some((c) => c.body.text?.includes("durata massima")));
+
+const failed = results.filter((r) => !r.ok).length;
+out.innerHTML += `\n${failed ? `<span class="ko">${failed} FALLITI</span>` : `<span class="ok">TUTTI OK (${results.length})</span>`}\n`;
+window.__results = { total: results.length, failed };
+</script>

@@ -1,0 +1,32 @@
+# Configurazione per chi usa wrangler (npx wrangler deploy).
+# In alternativa si può fare tutto dal pannello di Cloudflare: vedi README.
+
+name = "ephemeral-llm-bot"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+# Controllo di sicurezza ogni 10 minuti
+[triggers]
+crons = ["*/10 * * * *"]
+
+# Crea il namespace con:  npx wrangler kv namespace create STATE
+[[kv_namespaces]]
+binding = "STATE"
+id = "INSERISCI_ID_NAMESPACE"
+
+[vars]
+WEB_URL = "https://giuseppe-b.github.io/ephemeral-llm-bot/"
+# Generati da:  python scripts/pin_server.py
+SERVER_URL = "INSERISCI"
+SERVER_SHA256 = "INSERISCI"
+MODEL = "huihui-ai/Qwen2.5-7B-Instruct-abliterated-v2"
+MIN_VRAM_GB = "24"
+IDLE_MINUTES = "20"
+MAX_HOURS = "4"
+VLLM_ARGS = "--max-model-len 8192"
+
+# Secret (mai nel file):
+#   npx wrangler secret put TELEGRAM_BOT_TOKEN
+#   npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
+#   npx wrangler secret put TELEGRAM_USER_ID
+#   npx wrangler secret put RUNPOD_API_KEY
