@@ -44,7 +44,7 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (request.method !== "POST") return new Response("", { status: 404 });
-    if (url.pathname === "/pod-ended") return podEnded(request, env, ctx);
+    if (url.pathname === "/pod-event" || url.pathname === "/pod-ended") return podEvent(request, env, ctx);
 
     if (request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.TELEGRAM_WEBHOOK_SECRET) {
       return new Response("", { status: 403 });
@@ -210,8 +210,10 @@ async function modelSpec(env, id) {
     // pesi + margine per contesto e runtime, con vLLM che usa il 90% della memoria
     minVram: Math.ceil((weightsGB * 1.1 + 4) / 0.9),
     disk: Math.ceil(weightsGB * 1.1 + 40),
-    loadMinutes: Math.ceil(20 + weightsGB / 0.25 / 60),
-    etaMinutes: Math.ceil(3 + weightsGB / 0.5 / 60),
+    // Stime prudenti: download da Hugging Face a ~150 MB/s più avvio e compilazione.
+    // Il timeout di caricamento assume il caso lento (~100 MB/s) con ampio margine.
+    loadMinutes: Math.ceil(20 + weightsGB / 0.1 / 60),
+    etaMinutes: Math.ceil(4 + weightsGB / 0.15 / 60),
   };
 }
 
@@ -242,12 +244,23 @@ async function proposePlan(env, chatId, messageId, modelId, name) {
     "",
     `Pesi ${spec.weightsGB} GB · contesto ${spec.context.toLocaleString("it-IT")} token`,
     `GPU ${gpuLabel(best)} · <b>${best.price} $/h</b> · ${escapeHtml(best.dcs.join(", "))}`,
-    `Pronto in circa ${spec.etaMinutes}–${spec.etaMinutes * 2} min`,
+    etaLine(spec, await lastBoot(env, spec.model)),
   ];
   if (spec.weightsGB > 100) lines.push("", "⚠️ Modello molto grande: download lungo e costo alto anche durante l'avvio.");
   await edit(env, chatId, messageId, lines.join("\n"), {
     reply_markup: { inline_keyboard: [[{ text: `▶️ Avvia (${best.price} $/h)`, callback_data: "go" }, { text: "Annulla", callback_data: "no" }]] },
   });
+}
+
+/** Ultimo tempo di avvio misurato per questo modello (salvato quando arriva l'avviso "pronto"). */
+async function lastBoot(env, modelId) {
+  const boots = (await env.STATE.get("boots", "json")) || {};
+  return boots[modelId] || null;
+}
+
+function etaLine(spec, last) {
+  const estimate = `Pronto in circa ${spec.etaMinutes}–${spec.etaMinutes * 2} min`;
+  return last ? `${estimate} (l'ultima volta: ${last.minutes} min su ${escapeHtml(last.gpu)})` : `${estimate} (stima, la prima volta può variare parecchio)`;
 }
 
 const gpuLabel = (o) => `${o.count > 1 ? `${o.count}× ` : ""}${o.gpu}`;
@@ -282,7 +295,7 @@ async function launch(env, chatId, messageId, spec, origin) {
   const secret = randomB64(32);
   let pod;
   try {
-    pod = await createPod(env, secret, spec, `${origin}/pod-ended`);
+    pod = await createPod(env, secret, spec, `${origin}/pod-event`);
   } catch (e) {
     await edit(env, chatId, messageId, `⚠️ ${escapeHtml(e.message)}`);
     return;
@@ -291,7 +304,7 @@ async function launch(env, chatId, messageId, spec, origin) {
   const session = {
     podId: pod.id, chatId, linkMsgId: messageId, secret,
     startedAt: Date.now(), price: pod.price, gpu: gpuLabel(pod), dc: pod.dcs.join(", "),
-    model: spec.name,
+    model: spec.name, modelId: spec.model,
   };
   await env.STATE.put("session", JSON.stringify(session));
 
@@ -300,7 +313,7 @@ async function launch(env, chatId, messageId, spec, origin) {
     `🔐 <b>${escapeHtml(spec.name)}</b> in avvio`,
     `${escapeHtml(session.gpu)} · ${pod.price} $/h · ${escapeHtml(session.dc)}`,
     "",
-    `Pronto in circa ${spec.etaMinutes}–${spec.etaMinutes * 2} min. Puoi aprire il link subito: la pagina si collega da sola.`,
+    `${etaLine(spec, await lastBoot(env, spec.model))}. Puoi aprire il link subito: la pagina si collega da sola, e qui ti avviso quando il modello è pronto.`,
     "",
     "• Il link vale <b>una sola volta</b>: il primo browser che lo apre occupa la sessione.",
     `• Si spegne da solo dopo ${env.IDLE_MINUTES || 20} min di inattività (max ${env.MAX_HOURS || 4} h).`,
@@ -427,25 +440,48 @@ async function continueVerification(env) {
   await env.STATE.put("verify", JSON.stringify(v));
 }
 
-/** Avviso firmato dal pod quando la sessione finisce (inattività, Termina, errori). */
-async function podEnded(request, env, ctx) {
+/**
+ * Avvisi firmati dal pod con il segreto di sessione:
+ *   "ready" → il modello è carico: avviso su Telegram e tempo di avvio memorizzato
+ *   "ended" → la sessione finisce (inattività, Termina, errori): riepilogo e verifica eliminazione
+ */
+async function podEvent(request, env, ctx) {
   let body;
   try { body = await request.json(); } catch { return new Response("", { status: 400 }); }
+  const event = body.event || "ended";
+  const detail = body.detail ?? body.reason;
   const session = await getSession(env);
-  if (!session || !session.secret || body.pod !== session.podId || typeof body.reason !== "string") {
+  if (!session || !session.secret || body.pod !== session.podId || typeof detail !== "string" || !["ready", "ended"].includes(event)) {
     return new Response("", { status: 404 });
   }
-  const expected = await hmacHex(session.secret, `${PROTOCOL}|ended|${body.pod}|${body.reason}`);
+  const expected = await hmacHex(session.secret, `${PROTOCOL}|${event}|${body.pod}|${detail}`);
   if (!safeEqual(expected, String(body.mac || ""))) return new Response("", { status: 403 });
 
+  if (event === "ready") {
+    ctx.waitUntil(modelReady(env, session).catch((e) => console.log("errore:", e.message)));
+    return new Response("ok");
+  }
   ctx.waitUntil((async () => {
-    const summary = endMessage(session, body.reason);
+    const summary = endMessage(session, detail);
     await clearSession(env, session);
     // Il pod si sta eliminando da solo: chiedo comunque l'eliminazione e poi verifico
     const ids = await deleteAllPods(env);
     await endAndConfirm(env, session.chatId, summary, [...new Set([session.podId, ...ids])]);
   })().catch((e) => console.log("errore:", e.message)));
   return new Response("ok");
+}
+
+async function modelReady(env, session) {
+  if (session.readyAt) return;   // già segnalato
+  session.readyAt = Date.now();
+  await env.STATE.put("session", JSON.stringify(session));
+  const minutes = Math.round((session.readyAt - session.startedAt) / 6000) / 10;
+  if (session.modelId) {
+    const boots = (await env.STATE.get("boots", "json")) || {};
+    boots[session.modelId] = { minutes, gpu: session.gpu, at: session.readyAt };
+    await env.STATE.put("boots", JSON.stringify(boots));
+  }
+  await say(env, session.chatId, `✅ <b>${escapeHtml(session.model || "Modello")}</b> pronto in ${minutes} min. Apri la chat dal pulsante qui sopra.`);
 }
 
 /** Controllo periodico: rete di sicurezza se l'autodistruzione del pod non è riuscita. */

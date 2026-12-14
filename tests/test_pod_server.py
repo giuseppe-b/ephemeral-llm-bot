@@ -248,22 +248,29 @@ def test_self_destruct_calls_runpod_api():
         run_server_until_exit({
             "IDLE_MINUTES": "0.1",
             "VLLM_URL": f"http://127.0.0.1:{port}",
+            "SPAWN_VLLM": "0",
             "RUNPOD_API_URL": f"http://127.0.0.1:{port}",
             "RUNPOD_API_KEY": "chiave-del-pod",
             "RUNPOD_POD_ID": "pod123",
             "SESSION_SECRET": b64e(secret),
-            "NOTIFY_URL": f"http://127.0.0.1:{port}/pod-ended",
-        }, with_model=False)
+            "NOTIFY_URL": f"http://127.0.0.1:{port}/pod-event",
+        }, with_model=True)
     finally:
         fake.kill()
     log = fake.stdout.read()
     assert "DELETE pod123 Bearer chiave-del-pod" in log
-    # L'avviso al bot arriva prima dell'eliminazione ed è firmato con il segreto
-    ended = next(l for l in log.splitlines() if l.startswith("ENDED"))
-    _, pod, reason, signature = ended.split(" ", 3)[0], *ended.split(" ")[1:2], " ".join(ended.split(" ")[2:-1]), ended.split(" ")[-1]
-    expected = hmac.new(secret, PROTOCOL + b"|ended|" + b"pod123" + b"|" + reason.encode(), hashlib.sha256).hexdigest()
-    assert pod == "pod123" and reason == "inattività" and signature == expected
-    assert log.index("ENDED") < log.index("DELETE")
+    events = {e.split(" ")[1]: e.split(" ", 4) for e in log.splitlines() if e.startswith("EVENT")}
+
+    def signed(event, detail):
+        return hmac.new(secret, PROTOCOL + f"|{event}|".encode() + b"pod123|" + detail.encode(), hashlib.sha256).hexdigest()
+
+    # "pronto" quando il modello si carica, firmato con il segreto
+    _, _, pod, signature, seconds = events["ready"]
+    assert pod == "pod123" and signature == signed("ready", seconds) and seconds.isdigit()
+    # "terminato" prima dell'eliminazione, con il motivo
+    _, _, pod, signature, reason = events["ended"]
+    assert reason == "inattività" and signature == signed("ended", reason)
+    assert log.index("EVENT ended") < log.index("DELETE")
 
 
 def test_vllm_crash_reason_reaches_bot():
@@ -282,10 +289,10 @@ def test_vllm_crash_reason_reaches_bot():
             "SPAWN_VLLM": "1",
             "VLLM_COMMAND": crash,
             "VLLM_URL": f"http://127.0.0.1:{free_port()}",
-            "NOTIFY_URL": f"http://127.0.0.1:{port}/pod-ended",
+            "NOTIFY_URL": f"http://127.0.0.1:{port}/pod-event",
             "RUNPOD_POD_ID": "pod9",
         }, with_model=False)
     finally:
         fake.kill()
-    ended = next(l for l in fake.stdout.read().splitlines() if l.startswith("ENDED"))
+    ended = next(l for l in fake.stdout.read().splitlines() if l.startswith("EVENT ended"))
     assert "vLLM terminato (codice 1): ValueError: Model architectures [FooForCausalLM] are not supported" in ended

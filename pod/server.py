@@ -237,27 +237,30 @@ async def end(request: Request):
     return {"d": encrypt({"ok": True})}
 
 
-async def notify_bot(reason: str) -> None:
-    """Avvisa il bot che la sessione è finita, così su Telegram arrivano subito durata e costo.
+async def notify_bot(event: str, detail: str) -> None:
+    """Avvisa il bot: "ready" quando il modello è carico, "ended" prima dell'autodistruzione.
 
     Il messaggio è firmato con il segreto di sessione: il bot lo accetta solo dal suo pod.
     """
     url, pod_id = os.environ.get("NOTIFY_URL"), os.environ.get("RUNPOD_POD_ID", "")
     if not url:
         return
-    signature = mac(PROTOCOL, b"|ended|", pod_id.encode(), b"|", reason.encode()).hex()
+    signature = mac(PROTOCOL, f"|{event}|".encode(), pod_id.encode(), b"|", detail.encode()).hex()
+    body = {"pod": pod_id, "event": event, "detail": detail, "mac": signature}
+    if event == "ended":
+        body["reason"] = detail   # compatibilità con il bot precedente
     try:
         async with httpx.AsyncClient(timeout=15) as client:
-            r = await client.post(url, json={"pod": pod_id, "reason": reason, "mac": signature})
-            print(f"  avviso al bot -> {r.status_code}", flush=True)
+            r = await client.post(url, json=body)
+            print(f"  avviso '{event}' al bot -> {r.status_code}", flush=True)
     except httpx.HTTPError as e:
-        print(f"  avviso al bot fallito: {type(e).__name__}", flush=True)
+        print(f"  avviso '{event}' al bot fallito: {type(e).__name__}", flush=True)
 
 
 async def self_destruct(reason: str) -> None:
     """Elimina il pod tramite la chiave API che RunPod inietta in ogni pod."""
     print(f"autodistruzione: {reason}", flush=True)
-    await notify_bot(reason)
+    await notify_bot("ended", reason)
     key, pod_id = os.environ.get("RUNPOD_API_KEY"), os.environ.get("RUNPOD_POD_ID")
     if key and pod_id:
         headers = {"Authorization": f"Bearer {key}"}
@@ -295,6 +298,7 @@ async def supervisor(vllm: subprocess.Popen | None) -> None:
                         st.ready = True
                         st.last_activity = time.time()
                         print(f"modello pronto in {now - st.started:.0f} s", flush=True)
+                        asyncio.create_task(notify_bot("ready", f"{now - st.started:.0f}"))
                 except httpx.HTTPError:
                     pass
                 if not st.ready and now - st.started > LOAD_TIMEOUT_S:

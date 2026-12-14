@@ -142,6 +142,7 @@ const plan = lastEdit().body;
 check("il preset mostra GPU e costo prima di avviare", plan.text.includes("RTX 3090") && plan.text.includes("0.5 $/h")
   && plan.reply_markup.inline_keyboard[0][0].callback_data === "go" && createAttempts.length === 0);
 check("contesto 32768 token per il 7B", plan.text.includes("32.768"));
+check("prima volta: stima prudente con avvertenza", plan.text.includes("Pronto in circa 6–12 min") && plan.text.includes("prima volta"));
 
 await press("go");
 const session = await KV.get("session", "json");
@@ -150,7 +151,7 @@ const frag = new URLSearchParams(link.split("#")[1]);
 const pod = pods[session?.podId];
 check("se la GPU scelta è esaurita passa alla successiva", createAttempts.length === 2 && createAttempts[1].gpu.id === "RTX A5000");
 check("il pod riceve modello, contesto e indirizzo per l'avviso di fine", pod?.env.MODEL === "huihui-ai/Qwen2.5-7B-Instruct-abliterated-v2"
-  && pod.env.VLLM_ARGS === "--max-model-len 32768" && pod.env.NOTIFY_URL === `${ORIGIN}/pod-ended`);
+  && pod.env.VLLM_ARGS === "--max-model-len 32768" && pod.env.NOTIFY_URL === `${ORIGIN}/pod-event`);
 check("link con host del pod e segreto nel #", frag.get("h") === `${session.podId}-8000.proxy.runpod.net` && frag.get("k") === pod.env.SESSION_SECRET);
 check("origine consentita = origine della pagina", pod.env.ALLOWED_ORIGIN === "https://example.github.io");
 check("il segreto non compare nel testo del messaggio", !lastEdit().body.text.includes(frag.get("k")));
@@ -190,13 +191,42 @@ check("Annulla cancella la proposta", lastText() === "Annullato." && !kv.has("pe
 await press("go");
 check("Avvia dopo Annulla non crea pod", createAttempts.length === 0 && lastText().includes("scaduta"));
 
+// ---------- test: modello pronto ----------
+async function sign(secret, text) {
+  const raw = Uint8Array.from(atob(secret.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((secret.length + 3) % 4)), (c) => c.charCodeAt(0));
+  const k = await crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return [...new Uint8Array(await crypto.subtle.sign("HMAC", k, new TextEncoder().encode(text)))].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+const post = (path, body) => worker.fetch(new Request(`${ORIGIN}${path}`, { method: "POST", body: JSON.stringify(body) }), baseEnv, { waitUntil: (p) => p });
+
+reset();
+await startPreset();
+{
+  const s = await KV.get("session", "json");
+  s.startedAt -= 7.5 * 60000;   // pod creato 7,5 minuti fa
+  await KV.put("session", JSON.stringify(s));
+  tgCalls = [];
+  const forged = await post("/pod-event", { pod: s.podId, event: "ready", detail: "300", mac: await sign(s.secret, `${_test.PROTOCOL}|ended|${s.podId}|300`) });
+  check("avviso 'pronto' con firma di un altro evento → 403", forged.status === 403 && tgCalls.length === 0);
+  const ok = await post("/pod-event", { pod: s.podId, event: "ready", detail: "300", mac: await sign(s.secret, `${_test.PROTOCOL}|ready|${s.podId}|300`) });
+  await until(() => tgCalls.some((c) => c.method === "sendMessage"));
+  check("avviso 'pronto' firmato → Telegram: pronto in 7.5 min", ok.status === 200 && lastText().includes("pronto in 7.5 min") && lastText().includes("Qwen2.5 7B"));
+  await post("/pod-event", { pod: s.podId, event: "ready", detail: "300", mac: await sign(s.secret, `${_test.PROTOCOL}|ready|${s.podId}|300`) });
+  await new Promise((r) => setTimeout(r, 50));
+  check("un secondo avviso 'pronto' non viene ripetuto", tgCalls.filter((c) => c.body.text?.includes("pronto in")).length === 1);
+  await send("/stop");
+  tgCalls = [];
+  await send("/start qwen7b");
+  check("la proposta successiva mostra l'ultimo tempo misurato", lastText().includes("l'ultima volta: 7.5 min su RTX A5000"));
+}
+
 // ---------- test: fine sessione ----------
 reset();
 await startPreset();
 const s1 = await KV.get("session", "json");
 const ctx = { waitUntil: () => {} };
 const ended = (body) => worker.fetch(new Request(`${ORIGIN}/pod-ended`, { method: "POST", body: JSON.stringify(body) }), baseEnv, ctx);
-check("avviso di fine con firma sbagliata → 403", (await ended({ pod: s1.podId, reason: "inattività", mac: "00" })).status === 403 && kv.has("session"));
+check("vecchio indirizzo /pod-ended ancora accettato (compatibilità) — firma sbagliata → 403", (await ended({ pod: s1.podId, reason: "inattività", mac: "00" })).status === 403 && kv.has("session"));
 check("avviso di fine per un altro pod → 404", (await ended({ pod: "altro", reason: "x", mac: "00" })).status === 404);
 
 const secretBytes = Uint8Array.from(atob(s1.secret.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s1.secret.length + 3) % 4)), (c) => c.charCodeAt(0));

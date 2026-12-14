@@ -33,11 +33,11 @@ async def completions(request: Request):
     return StreamingResponse(stream(), media_type="text/event-stream")
 
 
-@app.post("/pod-ended")
-async def pod_ended(request: Request):
-    # Finto bot: registra l'avviso di fine sessione
+@app.post("/pod-event")
+async def pod_event(request: Request):
+    # Finto bot: registra gli avvisi del pod ("ready" / "ended")
     body = await request.json()
-    print(f"ENDED {body['pod']} {body['reason']} {body['mac']}", flush=True)
+    print(f"EVENT {body['event']} {body['pod']} {body['mac']} {body['detail']}", flush=True)
     return {}
 
 
