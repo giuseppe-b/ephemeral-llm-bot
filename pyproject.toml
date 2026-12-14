@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "ephemeral-llm-bot"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = ["requests", "openai", "python-dotenv"]
+dependencies = ["requests", "python-dotenv"]
 
 [project.optional-dependencies]
 pod = ["fastapi", "uvicorn", "httpx", "cryptography"]

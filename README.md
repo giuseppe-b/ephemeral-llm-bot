@@ -21,15 +21,17 @@ Nothing runs permanently: the bot is a Cloudflare Worker that only executes when
 3. The page reads the secret from the URL fragment (never sent to any server), removes it from the address bar, and performs an **ECDH P-256 handshake authenticated with HMAC(secret)**. Both sides derive AES-256-GCM keys with HKDF.
 4. The pod accepts **one handshake only**: anyone opening the link afterwards — including Telegram — is rejected, and you'd notice.
 5. Every message and every streamed token is encrypted. The conversation lives only in the browser's memory.
-6. The pod deletes itself after `IDLE_MINUTES` of inactivity, `MAX_HOURS` of lifetime, or when you press *Termina*, first sending the bot a notice signed with the session secret so Telegram immediately gets reason, duration and cost. `/stop` destroys it immediately; a 10-minute cron watchdog cleans up anything left over.
+6. The page renders Markdown, LaTeX (self-hosted KaTeX) and the collapsible reasoning of "thinking" models.
+7. The pod deletes itself after `IDLE_MINUTES` of inactivity, `MAX_HOURS` of lifetime, or when you press *Termina*, first sending the bot a notice signed with the session secret so Telegram immediately gets reason, duration and cost (and, if vLLM fails while loading, its error line). `/stop` destroys it immediately. In every case the bot then polls RunPod and only reports **✅ deleted** once the pod is really gone; a 10-minute cron watchdog retries and alerts if it isn't.
 
 ## Who sees what
 
 | Party | Sees | Conversation? |
 |---|---|---|
 | Telegram | commands, timestamps, the link (useless after first use) | no |
-| Cloudflare | commands, RunPod API key, bot token | no |
-| GitHub | page downloads | no |
+| Cloudflare | commands, RunPod API key, bot token, the session secret (it generates it) | no |
+| GitHub | page downloads, the pod downloading `server.py` | no |
+| Hugging Face | the pod downloading the model weights | no |
 | RunPod proxy / network | ciphertext, timing, sizes | no |
 | **The GPU machine** | plaintext in memory while generating | **in principle yes** |
 
@@ -44,7 +46,7 @@ Session keys are ephemeral: someone who records the traffic and later obtains th
 | `worker/worker.js` | Telegram bot (Cloudflare Worker, single file, no dependencies) |
 | `pod/server.py` | encrypted server in front of vLLM, self-destruct logic |
 | `web/` | static chat page (no external resources, strict CSP) |
-| `src/ephemeral_llm_bot/`, `scripts/pod_cli.py` | Python RunPod client and manual CLI (debugging) |
+| `src/ephemeral_llm_bot/`, `scripts/pod_cli.py` | read-only/delete RunPod CLI for debugging (pods are created by the bot) |
 | `scripts/pin_server.py` | prints `SERVER_URL` / `SERVER_SHA256` for the Worker |
 | `scripts/setup_telegram.py` | registers the Telegram webhook |
 | `scripts/dev_local.py` | runs page + pod server + mock model locally |
@@ -64,7 +66,7 @@ python -m http.server 8095          # then open /tests/worker_test.html
 ## Manual pod CLI
 
 ```bash
-python scripts/pod_cli.py catalog   # available EU GPUs, cheapest first
+python scripts/pod_cli.py catalog --vram 24   # available EU GPUs, cheapest first
 python scripts/pod_cli.py status    # status of the project pod
 python scripts/pod_cli.py list      # all pods on the account
 python scripts/pod_cli.py delete    # permanently delete the project pod
@@ -75,17 +77,21 @@ python scripts/pod_cli.py delete    # permanently delete the project pod
 - [x] RunPod client with cheapest EU Secure Cloud GPU auto-selection
 - [x] Encrypted pod server (ECDH + AES-GCM, single-use, self-destruct)
 - [x] Encrypted web chat page
-- [x] Serverless Telegram bot (`/start`, `/stop`, `/status`)
-- [ ] First live run on RunPod
+- [x] Serverless Telegram bot (`/start`, `/stop`, `/status`, `/modelli`)
+- [x] First live run on RunPod
+- [x] Model choice (presets or any Hugging Face safetensors model), multi-GPU sizing
+- [x] Verified deletion and end-of-session cost report
+- [ ] Calibrated boot-time estimates and a "model ready" notification
 - [ ] Confidential-computing GPU provider with attestation (Google Cloud)
 
 ## Benchmarks
 
-| GPU | Data center | Price | Boot time | Speed |
+| Model | GPU | Data center | Boot time (pod created → ready) | Speed |
 |---|---|---|---|---|
-| RTX 3090 24 GB | EU-CZ-1 | $0.50/h | ~8 min | 40 tok/s |
+| Qwen2.5 7B abliterated | RTX 3090 24 GB ($0.50/h) | EU-CZ-1 | ~8 min | 40 tok/s |
+| Qwen2.5 7B abliterated | RTX PRO 4000 Blackwell 24 GB | EU-RO-1 | ~4 min | – |
 
-Model: `huihui-ai/Qwen2.5-7B-Instruct-abliterated-v2`, max context 8192 tokens.
+Boot time is dominated by downloading the weights from Hugging Face on every session (nothing is kept on RunPod), so it grows with model size and varies with the data center's bandwidth.
 
 ## Responsible use
 

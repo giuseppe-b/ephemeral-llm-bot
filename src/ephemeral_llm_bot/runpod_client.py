@@ -1,5 +1,9 @@
+"""Client RunPod per la CLI di debug (scripts/pod_cli.py).
+
+I pod veri li crea il bot (worker/worker.js): qui si possono solo elencare, ispezionare ed eliminare.
+"""
+
 import os
-import time
 
 import requests
 
@@ -50,7 +54,7 @@ def gpu_catalog() -> list[dict]:
 
 
 def cheapest_options(min_vram: int) -> list[tuple[float, str, list[str]]]:
-    """(prezzo $/h, id GPU, data center EU liberi), dalla più economica."""
+    """(prezzo $/h, id GPU, data center EU liberi), dalla più economica. Usata da `pod_cli catalog`."""
     eu = eu_datacenters()
     options = []
     for gpu in gpu_catalog():
@@ -66,40 +70,6 @@ def cheapest_options(min_vram: int) -> list[tuple[float, str, list[str]]]:
     return sorted(options)
 
 
-def create_pod() -> tuple[str, str, float]:
-    """Crea il pod sulla GPU EU più economica disponibile. Restituisce (id, gpu, prezzo)."""
-    min_vram = int(os.getenv("MIN_VRAM_GB", "24"))
-    options = cheapest_options(min_vram)
-    if not options:
-        raise RuntimeError(f"Nessuna GPU Secure Cloud in Europa con almeno {min_vram} GB libera ora")
-
-    for price, gpu_id, dcs in options:
-        body = {
-            "name": POD_NAME,
-            "cloud": "SECURE",
-            "dataCenterIds": dcs,
-            "image": "vllm/vllm-openai:latest",
-            "gpu": {"id": gpu_id, "count": 1},
-            "disk": 60,
-            "ports": ["8000/http"],
-            "env": {"VLLM_API_KEY": os.environ["VLLM_API_KEY"]},
-            "entrypoint": ["python3", "-m", "vllm.entrypoints.openai.api_server"],
-            "cmd": [
-                "--model", os.getenv("MODEL", "huihui-ai/Qwen2.5-7B-Instruct-abliterated-v2"),
-                "--max-model-len", "8192",
-                "--host", "0.0.0.0",
-                "--port", "8000",
-            ],
-        }
-        print(f"  provo {gpu_id} a {price} $/h in {', '.join(dcs)}")
-        r = requests.post(f"{API}/pods", headers=_headers(), json=body, timeout=30)
-        if r.status_code == 400 and "no longer any instances" in r.text:
-            continue  # esaurita nel frattempo: provo la prossima
-        _check(r)
-        return r.json()["id"], gpu_id, price
-
-    raise RuntimeError("Tutte le GPU candidate si sono esaurite durante la creazione")
-
 def get_pod(pod_id: str) -> dict | None:
     """Restituisce il pod come dizionario, oppure None se non esiste."""
     r = requests.get(f"{API}/pods/{pod_id}", headers=_headers(), timeout=30)
@@ -107,21 +77,6 @@ def get_pod(pod_id: str) -> dict | None:
         return None
     _check(r)
     return r.json()
-
-
-def wait_until_running(pod_id: str, timeout_s: int = 600, every_s: int = 10) -> None:
-    """Controlla lo stato ogni `every_s` secondi finché il pod è RUNNING."""
-    deadline = time.time() + timeout_s
-    while time.time() < deadline:
-        pod = get_pod(pod_id)
-        status = pod["status"] if pod else "SPARITO"
-        print(f"  stato: {status}")
-        if status == "RUNNING":
-            return
-        if status in ("ERROR", "EXITED", "TERMINATED", "SPARITO"):
-            raise RuntimeError(f"Pod in stato {status}")
-        time.sleep(every_s)
-    raise TimeoutError(f"Pod non RUNNING dopo {timeout_s} s")
 
 
 def delete_pod(pod_id: str) -> None:

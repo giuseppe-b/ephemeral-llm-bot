@@ -11,14 +11,17 @@
 
 import asyncio
 import base64
+import collections
 import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import shlex
 import subprocess
 import sys
+import threading
 import time
 from contextlib import asynccontextmanager
 
@@ -280,7 +283,12 @@ async def supervisor(vllm: subprocess.Popen | None) -> None:
         while True:
             now = time.time()
             if vllm is not None and vllm.poll() is not None:
-                await self_destruct(f"vLLM terminato (codice {vllm.returncode})")
+                reason = f"vLLM terminato (codice {vllm.returncode})"
+                # Solo durante il caricamento: non esiste ancora nessuna conversazione,
+                # quindi il messaggio d'errore non può contenere nulla dell'utente.
+                if not st.ready and (detail := vllm_error()):
+                    reason += f": {detail}"
+                await self_destruct(reason)
             if not st.ready:
                 try:
                     if (await client.get(f"{VLLM_URL}/health")).status_code == 200:
@@ -298,6 +306,27 @@ async def supervisor(vllm: subprocess.Popen | None) -> None:
             await asyncio.sleep(5)
 
 
+VLLM_TAIL: collections.deque[str] = collections.deque(maxlen=200)
+ERROR_HINT = re.compile(r"(Error|Exception|error:|not supported|CUDA out of memory)")
+
+
+def vllm_error() -> str:
+    """Ultima riga d'errore significativa stampata da vLLM (per l'avviso su Telegram)."""
+    lines = [line for line in VLLM_TAIL if ERROR_HINT.search(line)]
+    if not lines:
+        return ""
+    line = re.sub(r"^\(?[A-Za-z]*\s*pid=\d+\)?\s*", "", lines[-1]).strip()
+    return line[-300:]
+
+
+def _pump(stream) -> None:
+    """Inoltra l'output di vLLM ai log del pod e ne tiene le ultime righe."""
+    for raw in iter(stream.readline, b""):
+        line = raw.decode(errors="replace").rstrip()
+        VLLM_TAIL.append(line)
+        print(line, flush=True)
+
+
 def start_vllm() -> subprocess.Popen | None:
     if not SPAWN_VLLM:
         return None
@@ -310,7 +339,11 @@ def start_vllm() -> subprocess.Popen | None:
         "--port", port,
         *shlex.split(VLLM_ARGS),
     ]
-    return subprocess.Popen(cmd)
+    if os.environ.get("VLLM_COMMAND"):   # solo per i test
+        cmd = shlex.split(os.environ["VLLM_COMMAND"])
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    threading.Thread(target=_pump, args=(proc.stdout,), daemon=True).start()
+    return proc
 
 
 if __name__ == "__main__":

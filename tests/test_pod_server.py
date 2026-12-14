@@ -264,3 +264,28 @@ def test_self_destruct_calls_runpod_api():
     expected = hmac.new(secret, PROTOCOL + b"|ended|" + b"pod123" + b"|" + reason.encode(), hashlib.sha256).hexdigest()
     assert pod == "pod123" and reason == "inattività" and signature == expected
     assert log.index("ENDED") < log.index("DELETE")
+
+
+def test_vllm_crash_reason_reaches_bot():
+    """Se vLLM muore durante il caricamento, il bot riceve l'ultima riga d'errore."""
+    port = free_port()
+    fake = subprocess.Popen(
+        [sys.executable, str(ROOT / "tests" / "mock_vllm.py"), str(port)],
+        stdout=subprocess.PIPE, text=True,
+    )
+    crash = (f'"{sys.executable}" -c "import sys,time; time.sleep(1); '
+             "print('INFO avvio'); print('(EngineCore pid=42) ValueError: Model architectures "
+             "[FooForCausalLM] are not supported'); sys.exit(1)\"")
+    try:
+        wait_for(f"http://127.0.0.1:{port}/health")
+        run_server_until_exit({
+            "SPAWN_VLLM": "1",
+            "VLLM_COMMAND": crash,
+            "VLLM_URL": f"http://127.0.0.1:{free_port()}",
+            "NOTIFY_URL": f"http://127.0.0.1:{port}/pod-ended",
+            "RUNPOD_POD_ID": "pod9",
+        }, with_model=False)
+    finally:
+        fake.kill()
+    ended = next(l for l in fake.stdout.read().splitlines() if l.startswith("ENDED"))
+    assert "vLLM terminato (codice 1): ValueError: Model architectures [FooForCausalLM] are not supported" in ended
