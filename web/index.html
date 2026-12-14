@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src https://*.proxy.runpod.net; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="theme-color" content="#0d0e0b">
+  <title>Sessione privata</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='5' fill='%23b9e769'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="bar">
+    <div class="brand">
+      <span class="dot" id="dot"></span>
+      <span class="brand-name">Sessione privata</span>
+    </div>
+    <div class="meta" id="meta"></div>
+    <button id="end" class="ghost" type="button" hidden>Termina</button>
+  </header>
+
+  <main>
+    <section id="boot" class="screen">
+      <div class="card">
+        <svg class="lock" viewBox="0 0 48 48" aria-hidden="true">
+          <rect x="10" y="21" width="28" height="20" rx="4"/>
+          <path d="M16 21v-5a8 8 0 0 1 16 0v5"/>
+          <circle cx="24" cy="31" r="2.5"/>
+        </svg>
+        <h1>Preparo la tua GPU privata</h1>
+        <p class="sub">Di solito servono 5–10 minuti. Puoi lasciare aperta questa pagina: si collega da sola.</p>
+        <ol class="steps" id="steps">
+          <li data-step="pod"><span class="tick"></span>Avvio della macchina</li>
+          <li data-step="lock"><span class="tick"></span>Canale cifrato</li>
+          <li data-step="model"><span class="tick"></span>Caricamento del modello</li>
+        </ol>
+        <div class="elapsed" id="elapsed">00:00</div>
+      </div>
+    </section>
+
+    <section id="error" class="screen" hidden>
+      <div class="card">
+        <h1 id="err-title"></h1>
+        <p class="sub" id="err-text"></p>
+      </div>
+    </section>
+
+    <section id="chat" hidden>
+      <div class="log" id="log">
+        <div class="empty" id="empty">
+          <p class="empty-title">Canale pronto</p>
+          <p>I messaggi vengono cifrati in questo browser prima di partire. Nessuno lungo il percorso può leggerli, e quando la sessione finisce la macchina viene distrutta.</p>
+        </div>
+      </div>
+      <form class="composer" id="composer" autocomplete="off">
+        <textarea id="input" rows="1" placeholder="Scrivi un messaggio…" aria-label="Messaggio"></textarea>
+        <button id="send" type="submit" aria-label="Invia">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h13M13 6l6 6-6 6"/></svg>
+        </button>
+      </form>
+      <p class="foot">Cifrato nel browser · nessun log · tutto sparisce allo spegnimento</p>
+    </section>
+  </main>
+</body>
+</html>
