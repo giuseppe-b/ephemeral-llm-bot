@@ -34,7 +34,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
 PROTOCOL = b"ephemeral-llm/v1"
-RUNPOD_API = "https://api.runpod.io/v2"
+RUNPOD_API = os.environ.get("RUNPOD_API_URL", "https://api.runpod.io/v2")
 
 
 def b64e(data: bytes) -> str:

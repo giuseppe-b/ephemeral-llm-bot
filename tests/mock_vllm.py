@@ -33,5 +33,12 @@ async def completions(request: Request):
     return StreamingResponse(stream(), media_type="text/event-stream")
 
 
+@app.delete("/pods/{pod_id}")
+async def delete_pod(pod_id: str, request: Request):
+    # Finto RunPod: registra la richiesta di autodistruzione
+    print(f"DELETE {pod_id} {request.headers.get('authorization')}", flush=True)
+    return {}
+
+
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=int(sys.argv[1]), log_level="warning")

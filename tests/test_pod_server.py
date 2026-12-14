@@ -191,3 +191,66 @@ def test_traffic_is_opaque(pod):
     assert "segretissimo" not in json.dumps(body)
     with httpx.stream("POST", f"{url}/chat", json=body) as r:
         assert "segretissimo" not in r.read().decode()
+
+
+def run_server_until_exit(extra_env: dict, with_model: bool, timeout: float = 30) -> float:
+    """Avvia il server con le variabili date e misura dopo quanto si autodistrugge."""
+    vllm_port, pod_port = free_port(), free_port()
+    mock = None
+    if with_model:
+        mock = subprocess.Popen([sys.executable, str(ROOT / "tests" / "mock_vllm.py"), str(vllm_port)])
+    env = {
+        **os.environ,
+        "SESSION_SECRET": b64e(secrets.token_bytes(32)),
+        "VLLM_URL": f"http://127.0.0.1:{vllm_port}",
+        "SPAWN_VLLM": "0",
+        "PORT": str(pod_port),
+        "RUNPOD_API_KEY": "",
+        **extra_env,
+    }
+    start = time.time()
+    server = subprocess.Popen([sys.executable, str(ROOT / "pod" / "server.py")], env=env)
+    try:
+        server.wait(timeout=timeout)
+        return time.time() - start
+    finally:
+        server.kill()
+        if mock:
+            mock.kill()
+
+
+def test_idle_self_destruct():
+    # 0.1 minuti = 6 secondi di inattività dopo che il modello è pronto
+    elapsed = run_server_until_exit({"IDLE_MINUTES": "0.1"}, with_model=True)
+    assert 5 < elapsed < 25
+
+
+def test_load_timeout_self_destruct():
+    # Il modello non parte mai: dopo 0.1 minuti il pod si elimina comunque
+    elapsed = run_server_until_exit({"LOAD_TIMEOUT_MINUTES": "0.1"}, with_model=False)
+    assert 5 < elapsed < 25
+
+
+def test_max_lifetime_self_destruct():
+    elapsed = run_server_until_exit({"MAX_HOURS": "0.002", "IDLE_MINUTES": "60"}, with_model=True)
+    assert 5 < elapsed < 25
+
+
+def test_self_destruct_calls_runpod_api():
+    port = free_port()
+    fake = subprocess.Popen(
+        [sys.executable, str(ROOT / "tests" / "mock_vllm.py"), str(port)],
+        stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        wait_for(f"http://127.0.0.1:{port}/health")
+        run_server_until_exit({
+            "IDLE_MINUTES": "0.1",
+            "VLLM_URL": f"http://127.0.0.1:{port}",
+            "RUNPOD_API_URL": f"http://127.0.0.1:{port}",
+            "RUNPOD_API_KEY": "chiave-del-pod",
+            "RUNPOD_POD_ID": "pod123",
+        }, with_model=False)
+    finally:
+        fake.kill()
+    assert "DELETE pod123 Bearer chiave-del-pod" in fake.stdout.read()
