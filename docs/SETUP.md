@@ -42,10 +42,12 @@ Dal pannello Cloudflare:
    | `WEB_URL` | Text | URL della pagina del passo 1, con la `/` finale |
    | `SERVER_URL` | Text | dal passo 2 |
    | `SERVER_SHA256` | Text | dal passo 2 |
-   | `MODEL` | Text | `huihui-ai/Qwen2.5-7B-Instruct-abliterated-v2` |
-   | `MIN_VRAM_GB` | Text | `24` |
-   | `IDLE_MINUTES` | Text | `20` |
-   | `MAX_HOURS` | Text | `4` |
+   | `IDLE_MINUTES` | Text | `20` (minuti di inattività prima dello spegnimento) |
+   | `MAX_HOURS` | Text | `4` (durata massima di una sessione) |
+   | `MAX_CONTEXT` | Text | `32768` (token di contesto, facoltativo) |
+   | `MAX_HOURLY_USD` | Text | `40` (spesa oraria massima accettata, facoltativo) |
+
+   Il modello non si imposta qui: lo scegli a ogni `/start`. Per cambiare i preset aggiungi `MODELS` con un JSON come `[{"alias":"qwen7b","name":"Qwen2.5 7B","model":"huihui-ai/Qwen2.5-7B-Instruct-abliterated-v2"}]`.
 
 6. **Settings → Trigger events → Cron**: `*/10 * * * *` (controllo di sicurezza ogni 10 minuti).
 7. Copia l'URL del Worker, ad esempio `https://ephemeral-llm-bot.<account>.workers.dev`.
@@ -66,8 +68,11 @@ Scrivi qualsiasi cosa al bot: finché `TELEGRAM_USER_ID` è vuoto, risponde solo
 
 ## 6. Uso
 
-- `/start`: in pochi secondi arriva il messaggio con il pulsante **Apri la chat privata**. La pagina mostra l'avanzamento e si collega da sola quando il modello è pronto (5–10 minuti).
+- `/start`: scegli un modello dai pulsanti, oppure scrivi `/start utente/modello` per uno qualsiasi di Hugging Face (formato safetensors). Il bot legge la dimensione del modello, sceglie la GPU europea adatta (anche più GPU per i modelli grandi), ti mostra **costo orario e tempo di avvio** e aspetta che tu prema **Avvia**.
+- Arriva poi il messaggio con il pulsante **Apri la chat privata**. La pagina mostra l'avanzamento e si collega da sola quando il modello è pronto.
+- A fine sessione (Termina, inattività, `/stop`) il bot ti scrive **motivo, durata e costo stimato**.
 - `/status`: stato del pod e costo stimato.
+- `/modelli`: elenco dei preset.
 - `/stop`: distrugge subito il pod e cancella il messaggio con il link.
 - Nella pagina, **Termina** fa autodistruggere il pod.
 

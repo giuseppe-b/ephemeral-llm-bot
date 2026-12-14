@@ -16,12 +16,12 @@ Nothing runs permanently: the bot is a Cloudflare Worker that only executes when
  Browser (GitHub Pages) ◀════ AES-GCM, ECDH session keys ══╧════════╝
 ```
 
-1. `/start` → the Worker picks the cheapest available **EU Secure Cloud** GPU, creates the pod and replies with a link `…/#h=<pod>&k=<secret>`.
+1. `/start` → pick a preset or any Hugging Face model (`/start org/model`). The Worker reads the model size, picks the cheapest **EU Secure Cloud** GPU setup that fits (multi-GPU with tensor parallelism when needed), shows the hourly cost and waits for confirmation. Then it creates the pod and replies with a link `…/#h=<pod>&k=<secret>`.
 2. The pod downloads `pod/server.py` pinned to a commit, **verifies its SHA-256**, then starts vLLM listening only on `127.0.0.1`.
 3. The page reads the secret from the URL fragment (never sent to any server), removes it from the address bar, and performs an **ECDH P-256 handshake authenticated with HMAC(secret)**. Both sides derive AES-256-GCM keys with HKDF.
 4. The pod accepts **one handshake only**: anyone opening the link afterwards — including Telegram — is rejected, and you'd notice.
 5. Every message and every streamed token is encrypted. The conversation lives only in the browser's memory.
-6. The pod deletes itself after `IDLE_MINUTES` of inactivity, `MAX_HOURS` of lifetime, or when you press *Termina*. `/stop` destroys it immediately; a 10-minute cron watchdog cleans up anything left over.
+6. The pod deletes itself after `IDLE_MINUTES` of inactivity, `MAX_HOURS` of lifetime, or when you press *Termina*, first sending the bot a notice signed with the session secret so Telegram immediately gets reason, duration and cost. `/stop` destroys it immediately; a 10-minute cron watchdog cleans up anything left over.
 
 ## Who sees what
 

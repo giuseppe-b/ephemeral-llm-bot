@@ -33,6 +33,14 @@ async def completions(request: Request):
     return StreamingResponse(stream(), media_type="text/event-stream")
 
 
+@app.post("/pod-ended")
+async def pod_ended(request: Request):
+    # Finto bot: registra l'avviso di fine sessione
+    body = await request.json()
+    print(f"ENDED {body['pod']} {body['reason']} {body['mac']}", flush=True)
+    return {}
+
+
 @app.delete("/pods/{pod_id}")
 async def delete_pod(pod_id: str, request: Request):
     # Finto RunPod: registra la richiesta di autodistruzione

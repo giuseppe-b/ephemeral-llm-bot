@@ -19,11 +19,12 @@ WEB_URL = "https://giuseppe-b.github.io/ephemeral-llm-bot/"
 # Generati da:  python scripts/pin_server.py
 SERVER_URL = "INSERISCI"
 SERVER_SHA256 = "INSERISCI"
-MODEL = "huihui-ai/Qwen2.5-7B-Instruct-abliterated-v2"
-MIN_VRAM_GB = "24"
 IDLE_MINUTES = "20"
 MAX_HOURS = "4"
-VLLM_ARGS = "--max-model-len 8192"
+MAX_CONTEXT = "32768"     # token di contesto massimi (se il modello ne supporta meno, usa i suoi)
+MAX_HOURLY_USD = "40"     # il bot rifiuta configurazioni GPU più care di così
+# MODELS = '[{"alias":"qwen7b","name":"Qwen2.5 7B","model":"huihui-ai/Qwen2.5-7B-Instruct-abliterated-v2"}]'
+# VLLM_EXTRA_ARGS = ""
 
 # Secret (mai nel file):
 #   npx wrangler secret put TELEGRAM_BOT_TOKEN

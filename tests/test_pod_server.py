@@ -135,7 +135,8 @@ class Client:
 
 def test_status_not_claimed(pod):
     url, _ = pod
-    assert httpx.get(f"{url}/status").json() == {"state": "ready", "claimed": False}
+    st = httpx.get(f"{url}/status").json()
+    assert st["state"] == "ready" and st["claimed"] is False
 
 
 def test_wrong_secret_rejected(pod):
@@ -237,7 +238,7 @@ def test_max_lifetime_self_destruct():
 
 
 def test_self_destruct_calls_runpod_api():
-    port = free_port()
+    port, secret = free_port(), secrets.token_bytes(32)
     fake = subprocess.Popen(
         [sys.executable, str(ROOT / "tests" / "mock_vllm.py"), str(port)],
         stdout=subprocess.PIPE, text=True,
@@ -250,7 +251,16 @@ def test_self_destruct_calls_runpod_api():
             "RUNPOD_API_URL": f"http://127.0.0.1:{port}",
             "RUNPOD_API_KEY": "chiave-del-pod",
             "RUNPOD_POD_ID": "pod123",
+            "SESSION_SECRET": b64e(secret),
+            "NOTIFY_URL": f"http://127.0.0.1:{port}/pod-ended",
         }, with_model=False)
     finally:
         fake.kill()
-    assert "DELETE pod123 Bearer chiave-del-pod" in fake.stdout.read()
+    log = fake.stdout.read()
+    assert "DELETE pod123 Bearer chiave-del-pod" in log
+    # L'avviso al bot arriva prima dell'eliminazione ed è firmato con il segreto
+    ended = next(l for l in log.splitlines() if l.startswith("ENDED"))
+    _, pod, reason, signature = ended.split(" ", 3)[0], *ended.split(" ")[1:2], " ".join(ended.split(" ")[2:-1]), ended.split(" ")[-1]
+    expected = hmac.new(secret, PROTOCOL + b"|ended|" + b"pod123" + b"|" + reason.encode(), hashlib.sha256).hexdigest()
+    assert pod == "pod123" and reason == "inattività" and signature == expected
+    assert log.index("ENDED") < log.index("DELETE")

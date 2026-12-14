@@ -2,20 +2,31 @@
  * Bot Telegram (telecomando) su Cloudflare Workers.
  *
  * Non gira in continuazione: Cloudflare lo esegue solo quando Telegram consegna un
- * messaggio (webhook) e, ogni 10 minuti, per il controllo di sicurezza (cron).
+ * messaggio (webhook), quando un pod avvisa che la sessione è finita e, ogni 10 minuti,
+ * per il controllo di sicurezza (cron).
  * Le conversazioni non passano mai da qui: il bot crea il pod, manda il link e lo distrugge.
  *
- * Binding richiesti (vedi wrangler.toml e README):
- *   KV:       STATE
- *   Secret:   TELEGRAM_BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET, TELEGRAM_USER_ID, RUNPOD_API_KEY
- *   Variabili: WEB_URL, SERVER_URL, SERVER_SHA256, MODEL, MIN_VRAM_GB, IDLE_MINUTES,
- *              MAX_HOURS, VLLM_ARGS
+ * Binding richiesti (vedi docs/SETUP.md):
+ *   KV:        STATE
+ *   Secret:    TELEGRAM_BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET, TELEGRAM_USER_ID, RUNPOD_API_KEY
+ *   Variabili: WEB_URL, SERVER_URL, SERVER_SHA256
+ *   Opzionali: IDLE_MINUTES (20), MAX_HOURS (4), MAX_CONTEXT (32768), MAX_HOURLY_USD (40),
+ *              MODELS (JSON con i preset), VLLM_EXTRA_ARGS
  */
 
 const RUNPOD = "https://api.runpod.io/v2";
+const HF = "https://huggingface.co";
 const POD_NAME = "ephemeral-llm";
+const PROTOCOL = "ephemeral-llm/v1";
 const AVAILABLE = new Set(["HIGH", "MEDIUM", "LOW"]);
 const GONE = new Set(["TERMINATED", "EXITED", "ERROR"]);
+const GPU_COUNTS = [1, 2, 4, 8];
+
+const DEFAULT_MODELS = [
+  { alias: "qwen7b", name: "Qwen2.5 7B abliterated", model: "huihui-ai/Qwen2.5-7B-Instruct-abliterated-v2" },
+  { alias: "qwen9b", name: "Qwen3.5 9B abliterated", model: "huihui-ai/Huihui-Qwen3.5-9B-abliterated" },
+  { alias: "qwen27b", name: "Qwen3.8 27B abliterated", model: "huihui-ai/Huihui-Qwen3.8-27B-abliterated" },
+];
 
 // Script di avvio del pod: scarica il server, ne verifica l'impronta e lo esegue.
 const BOOT = `set -e
@@ -31,13 +42,16 @@ exec python3 /srv.py`;
 
 export default {
   async fetch(request, env, ctx) {
+    const url = new URL(request.url);
     if (request.method !== "POST") return new Response("", { status: 404 });
+    if (url.pathname === "/pod-ended") return podEnded(request, env, ctx);
+
     if (request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.TELEGRAM_WEBHOOK_SECRET) {
       return new Response("", { status: 403 });
     }
     const update = await request.json();
     // Risponde subito a Telegram e lavora in background (evita doppi /start da ritrasmissioni)
-    ctx.waitUntil(onUpdate(update, env).catch((e) => console.log("errore:", e.message)));
+    ctx.waitUntil(onUpdate(update, env, url.origin).catch((e) => console.log("errore:", e.message)));
     return new Response("ok");
   },
 
@@ -55,30 +69,44 @@ async function tg(env, method, body) {
     body: JSON.stringify(body),
   });
   const data = await r.json();
-  if (!data.ok && method !== "deleteMessage") throw new Error(`Telegram ${method}: ${data.description}`);
+  if (!data.ok && !["deleteMessage", "answerCallbackQuery"].includes(method)) {
+    throw new Error(`Telegram ${method}: ${data.description}`);
+  }
   return data.result;
 }
 
 const say = (env, chatId, text, extra = {}) =>
   tg(env, "sendMessage", { chat_id: chatId, text, parse_mode: "HTML", ...extra });
 
-async function onUpdate(update, env) {
-  const msg = update.message;
-  if (!msg || !msg.text || msg.chat.type !== "private") return;
+const edit = (env, chatId, messageId, text, extra = {}) =>
+  tg(env, "editMessageText", { chat_id: chatId, message_id: messageId, text, parse_mode: "HTML", ...extra });
+
+async function onUpdate(update, env, origin) {
+  const msg = update.message || update.callback_query?.message;
+  const from = update.message?.from || update.callback_query?.from;
+  if (!msg || !from || msg.chat.type !== "private") return;
 
   // Primo avvio: senza TELEGRAM_USER_ID il bot dice solo a chi scrive qual è il suo ID
   if (!env.TELEGRAM_USER_ID) {
-    await say(env, msg.chat.id, `Il tuo ID Telegram è <code>${msg.from.id}</code>.\nImpostalo come secret TELEGRAM_USER_ID nel Worker.`);
+    await say(env, msg.chat.id, `Il tuo ID Telegram è <code>${from.id}</code>.\nImpostalo come secret TELEGRAM_USER_ID nel Worker.`);
     return;
   }
-  if (String(msg.from.id) !== String(env.TELEGRAM_USER_ID)) return;   // tutti gli altri: silenzio
+  if (String(from.id) !== String(env.TELEGRAM_USER_ID)) return;   // tutti gli altri: silenzio
 
-  const command = msg.text.trim().split(/[\s@]/)[0].toLowerCase();
   const chatId = msg.chat.id;
   try {
-    if (command === "/start") await startSession(env, chatId);
-    else if (command === "/stop") await stopSession(env, chatId);
-    else if (command === "/status") await status(env, chatId);
+    if (update.callback_query) {
+      await tg(env, "answerCallbackQuery", { callback_query_id: update.callback_query.id });
+      await onButton(env, chatId, msg.message_id, update.callback_query.data || "", origin);
+      return;
+    }
+    if (!msg.text) return;
+    const [command, ...args] = msg.text.trim().split(/\s+/);
+    const name = command.split("@")[0].toLowerCase();
+    if (name === "/start") await startCommand(env, chatId, args[0]);
+    else if (name === "/stop") await stopSession(env, chatId);
+    else if (name === "/status") await status(env, chatId);
+    else if (name === "/modelli") await listModels(env, chatId);
     else await help(env, chatId);
   } catch (e) {
     await say(env, chatId, `⚠️ ${escapeHtml(e.message)}`);
@@ -88,17 +116,143 @@ async function onUpdate(update, env) {
 async function help(env, chatId) {
   await say(env, chatId, [
     "<b>Comandi</b>",
-    "/start — accende una GPU privata e ti manda il link alla chat",
+    "/start — scegli il modello e accendi una GPU privata",
+    "/start <code>utente/modello</code> — qualsiasi modello di Hugging Face",
     "/stop — distrugge subito il pod",
     "/status — stato e costo della sessione",
+    "/modelli — elenco dei preset",
   ].join("\n"));
 }
 
-// ---------------- sessione ----------------
+// ---------------- scelta del modello ----------------
 
-async function getSession(env) {
-  return (await env.STATE.get("session", "json")) || null;
+function presets(env) {
+  return env.MODELS ? JSON.parse(env.MODELS) : DEFAULT_MODELS;
 }
+
+async function listModels(env, chatId) {
+  await say(env, chatId, presets(env)
+    .map((p) => `• <b>${escapeHtml(p.name)}</b> — <code>/start ${escapeHtml(p.alias)}</code>\n  <code>${escapeHtml(p.model)}</code>`)
+    .join("\n"));
+}
+
+async function startCommand(env, chatId, arg) {
+  const missing = missingConfig(env);
+  if (missing.length) {
+    await say(env, chatId, `⚙️ Configurazione incompleta del Worker. Mancano:\n${missing.map((m) => `• <code>${escapeHtml(m)}</code>`).join("\n")}`);
+    return;
+  }
+  if (await activeSession(env)) {
+    await say(env, chatId, "C'è già una sessione attiva. Usa /status per vederla o /stop per chiuderla.");
+    return;
+  }
+  if (!arg) {
+    await say(env, chatId, "Quale modello vuoi usare?\n<i>Oppure</i> <code>/start utente/modello</code> <i>per uno qualsiasi di Hugging Face.</i>", {
+      reply_markup: { inline_keyboard: presets(env).map((p) => [{ text: p.name, callback_data: `p:${p.alias}` }]) },
+    });
+    return;
+  }
+  const preset = presets(env).find((p) => p.alias.toLowerCase() === arg.toLowerCase());
+  const wait = await say(env, chatId, "🔎 Calcolo GPU e costo…");
+  await proposePlan(env, chatId, wait.message_id, preset?.model || arg, preset?.name);
+}
+
+async function onButton(env, chatId, messageId, data, origin) {
+  if (data.startsWith("p:")) {
+    const preset = presets(env).find((p) => p.alias === data.slice(2));
+    if (!preset) return;
+    await edit(env, chatId, messageId, "🔎 Calcolo GPU e costo…");
+    await proposePlan(env, chatId, messageId, preset.model, preset.name);
+  } else if (data === "go") {
+    const pending = await env.STATE.get("pending", "json");
+    await env.STATE.delete("pending");
+    if (!pending || Date.now() - pending.at > 15 * 60000) {
+      await edit(env, chatId, messageId, "Proposta scaduta: rifai /start.");
+      return;
+    }
+    if (await activeSession(env)) {
+      await edit(env, chatId, messageId, "C'è già una sessione attiva. /status o /stop.");
+      return;
+    }
+    await launch(env, chatId, messageId, pending.spec, origin);
+  } else if (data === "no") {
+    await env.STATE.delete("pending");
+    await edit(env, chatId, messageId, "Annullato.");
+  }
+}
+
+/** Legge il modello da Hugging Face e stima memoria GPU, disco e tempi. */
+async function modelSpec(env, id) {
+  if (!/^[\w.-]+\/[\w.-]+$/.test(id)) {
+    throw new Error("Scrivi il modello come utente/nome, ad esempio huihui-ai/Qwen2.5-7B-Instruct-abliterated-v2, oppure usa /modelli.");
+  }
+  const r = await fetch(`${HF}/api/models/${id}?blobs=true`);
+  if (!r.ok) throw new Error(`Modello ${id} non trovato su Hugging Face (o privato).`);
+  const info = await r.json();
+  if (info.gated) throw new Error("Il modello richiede l'accettazione di una licenza su Hugging Face: non supportato.");
+
+  const bytes = (info.siblings || [])
+    .filter((f) => f.rfilename.endsWith(".safetensors"))
+    .reduce((n, f) => n + (f.size || 0), 0);
+  if (!bytes) throw new Error("Il modello non ha file .safetensors: vLLM non può caricarlo (i GGUF non sono supportati).");
+
+  let config = {};
+  const c = await fetch(`${HF}/${id}/resolve/main/config.json`);
+  if (c.ok) config = await c.json();
+  const native = config.max_position_embeddings || config.text_config?.max_position_embeddings || 8192;
+  const context = Math.min(native, Number(env.MAX_CONTEXT || 32768));
+
+  const weightsGB = bytes / 1e9;
+  return {
+    model: id,
+    weightsGB: Math.round(weightsGB * 10) / 10,
+    context,
+    // pesi + margine per contesto e runtime, con vLLM che usa il 90% della memoria
+    minVram: Math.ceil((weightsGB * 1.1 + 4) / 0.9),
+    disk: Math.ceil(weightsGB * 1.1 + 40),
+    loadMinutes: Math.ceil(20 + weightsGB / 0.25 / 60),
+    etaMinutes: Math.ceil(3 + weightsGB / 0.5 / 60),
+  };
+}
+
+async function proposePlan(env, chatId, messageId, modelId, name) {
+  let spec, options;
+  try {
+    spec = await modelSpec(env, modelId);
+    spec.name = name || modelId.split("/")[1];
+    options = await gpuOptions(env, spec.minVram);
+  } catch (e) {
+    await edit(env, chatId, messageId, `⚠️ ${escapeHtml(e.message)}`);
+    return;
+  }
+  const cap = Number(env.MAX_HOURLY_USD || 40);
+  const best = options.find((o) => o.price <= cap);
+  if (!best) {
+    const cheapest = options[0];
+    await edit(env, chatId, messageId, cheapest
+      ? `⚠️ <b>${escapeHtml(spec.name)}</b> (${spec.weightsGB} GB) richiede ${gpuLabel(cheapest)} a ${cheapest.price} $/h, oltre il limite di ${cap} $/h (MAX_HOURLY_USD).`
+      : `⚠️ Nessuna GPU in Europa con ${spec.minVram} GB di memoria libera ora per <b>${escapeHtml(spec.name)}</b> (${spec.weightsGB} GB).`);
+    return;
+  }
+
+  await env.STATE.put("pending", JSON.stringify({ spec, at: Date.now() }));
+  const lines = [
+    `<b>${escapeHtml(spec.name)}</b>`,
+    `<code>${escapeHtml(spec.model)}</code>`,
+    "",
+    `Pesi ${spec.weightsGB} GB · contesto ${spec.context.toLocaleString("it-IT")} token`,
+    `GPU ${gpuLabel(best)} · <b>${best.price} $/h</b> · ${escapeHtml(best.dcs.join(", "))}`,
+    `Pronto in circa ${spec.etaMinutes}–${spec.etaMinutes * 2} min`,
+  ];
+  if (spec.weightsGB > 100) lines.push("", "⚠️ Modello molto grande: download lungo e costo alto anche durante l'avvio.");
+  await edit(env, chatId, messageId, lines.join("\n"), {
+    reply_markup: { inline_keyboard: [[{ text: `▶️ Avvia (${best.price} $/h)`, callback_data: "go" }, { text: "Annulla", callback_data: "no" }]] },
+  });
+}
+
+const gpuLabel = (o) => `${o.count > 1 ? `${o.count}× ` : ""}${o.gpu}`;
+
+// ---------------- sessione ----------------
 
 function missingConfig(env) {
   const missing = ["RUNPOD_API_KEY", "WEB_URL", "SERVER_URL", "SERVER_SHA256"].filter((k) => !env[k]);
@@ -109,53 +263,49 @@ function missingConfig(env) {
   return missing;
 }
 
-async function startSession(env, chatId) {
-  const missing = missingConfig(env);
-  if (missing.length) {
-    await say(env, chatId, `⚙️ Configurazione incompleta del Worker. Mancano:\n${missing.map((m) => `• <code>${escapeHtml(m)}</code>`).join("\n")}`);
-    return;
-  }
-  const existing = await getSession(env);
-  if (existing) {
-    const pod = await getPod(env, existing.podId);
-    if (pod && !GONE.has(pod.status)) {
-      await say(env, chatId, "C'è già una sessione attiva. Usa /status per vederla o /stop per chiuderla.");
-      return;
-    }
-    await clearSession(env, existing);
-  }
+async function getSession(env) {
+  return (await env.STATE.get("session", "json")) || null;
+}
 
-  const wait = await say(env, chatId, "⏳ Cerco la GPU europea più economica…");
+/** Sessione ancora viva; se il pod non c'è più, ripulisce. */
+async function activeSession(env) {
+  const session = await getSession(env);
+  if (!session) return null;
+  const pod = await getPod(env, session.podId);
+  if (pod && !GONE.has(pod.status)) return session;
+  await clearSession(env, session);
+  return null;
+}
+
+async function launch(env, chatId, messageId, spec, origin) {
+  await edit(env, chatId, messageId, `⏳ Avvio di <b>${escapeHtml(spec.name)}</b>…`);
   const secret = randomB64(32);
   let pod;
   try {
-    pod = await createPod(env, secret);
+    pod = await createPod(env, secret, spec, `${origin}/pod-ended`);
   } catch (e) {
-    await tg(env, "editMessageText", { chat_id: chatId, message_id: wait.message_id, text: `⚠️ ${e.message}` });
+    await edit(env, chatId, messageId, `⚠️ ${escapeHtml(e.message)}`);
     return;
   }
 
   const session = {
-    podId: pod.id, chatId, linkMsgId: wait.message_id,
-    startedAt: Date.now(), price: pod.price, gpu: pod.gpu, dc: pod.dcs.join(", "),
+    podId: pod.id, chatId, linkMsgId: messageId, secret,
+    startedAt: Date.now(), price: pod.price, gpu: gpuLabel(pod), dc: pod.dcs.join(", "),
+    model: spec.name,
   };
   await env.STATE.put("session", JSON.stringify(session));
 
   const link = `${env.WEB_URL}#h=${pod.id}-8000.proxy.runpod.net&k=${secret}`;
-  await tg(env, "editMessageText", {
-    chat_id: chatId,
-    message_id: wait.message_id,
-    parse_mode: "HTML",
-    text: [
-      "🔐 <b>GPU privata in avvio</b>",
-      `${escapeHtml(pod.gpu)} · ${pod.price} $/h · ${escapeHtml(session.dc)}`,
-      "",
-      "Il modello impiega 5–10 minuti a caricarsi. Puoi aprire il link subito: la pagina si collega da sola.",
-      "",
-      "• Il link vale <b>una sola volta</b>: il primo browser che lo apre occupa la sessione.",
-      `• Si spegne da solo dopo ${env.IDLE_MINUTES || 20} min di inattività (max ${env.MAX_HOURS || 4} h).`,
-      "• /stop distrugge tutto subito.",
-    ].join("\n"),
+  await edit(env, chatId, messageId, [
+    `🔐 <b>${escapeHtml(spec.name)}</b> in avvio`,
+    `${escapeHtml(session.gpu)} · ${pod.price} $/h · ${escapeHtml(session.dc)}`,
+    "",
+    `Pronto in circa ${spec.etaMinutes}–${spec.etaMinutes * 2} min. Puoi aprire il link subito: la pagina si collega da sola.`,
+    "",
+    "• Il link vale <b>una sola volta</b>: il primo browser che lo apre occupa la sessione.",
+    `• Si spegne da solo dopo ${env.IDLE_MINUTES || 20} min di inattività (max ${env.MAX_HOURS || 4} h).`,
+    "• /stop distrugge tutto subito.",
+  ].join("\n"), {
     reply_markup: { inline_keyboard: [[{ text: "Apri la chat privata", url: link }]] },
   });
 }
@@ -168,7 +318,7 @@ async function stopSession(env, chatId) {
     await say(env, chatId, "Nessun pod attivo.");
     return;
   }
-  await say(env, chatId, `🧨 Pod distrutto.${session ? " " + costLine(session) : ""}`);
+  await say(env, chatId, endMessage(session, "/stop"));
 }
 
 async function status(env, chatId) {
@@ -187,8 +337,8 @@ async function status(env, chatId) {
     }
   } catch { /* pod ancora in avvio */ }
   await say(env, chatId, [
+    `<b>${escapeHtml(session.model || "Modello")}</b>: ${model}`,
     `<b>Pod</b>: ${escapeHtml(pod ? pod.status : "inesistente")}`,
-    `<b>Modello</b>: ${model}`,
     `<b>GPU</b>: ${escapeHtml(session.gpu)} · ${escapeHtml(session.dc)}`,
     costLine(session),
   ].join("\n"));
@@ -202,8 +352,37 @@ async function clearSession(env, session) {
 }
 
 function costLine(session) {
-  const hours = (Date.now() - session.startedAt) / 3600000;
-  return `Durata ${Math.round(hours * 60)} min · costo stimato ${(hours * session.price).toFixed(2)} $`;
+  const ms = Date.now() - session.startedAt;
+  const min = Math.round(ms / 60000);
+  const duration = min >= 60 ? `${Math.floor(min / 60)} h ${min % 60} min` : `${min} min`;
+  return `Durata ${duration} · costo stimato ${((ms / 3600000) * session.price).toFixed(2)} $`;
+}
+
+function endMessage(session, reason) {
+  const lines = [`🧨 <b>Sessione terminata</b> (${escapeHtml(reason)})`, "Pod distrutto, nulla è stato conservato."];
+  if (session) lines.push("", `${escapeHtml(session.model || "")} · ${escapeHtml(session.gpu)}`, costLine(session));
+  return lines.join("\n");
+}
+
+/** Avviso firmato dal pod quando la sessione finisce (inattività, Termina, errori). */
+async function podEnded(request, env, ctx) {
+  let body;
+  try { body = await request.json(); } catch { return new Response("", { status: 400 }); }
+  const session = await getSession(env);
+  if (!session || !session.secret || body.pod !== session.podId || typeof body.reason !== "string") {
+    return new Response("", { status: 404 });
+  }
+  const expected = await hmacHex(session.secret, `${PROTOCOL}|ended|${body.pod}|${body.reason}`);
+  if (!safeEqual(expected, String(body.mac || ""))) return new Response("", { status: 403 });
+
+  ctx.waitUntil((async () => {
+    await clearSession(env, session);
+    await say(env, session.chatId, endMessage(session, body.reason));
+    // Il pod si elimina da solo; questo è solo per sicurezza, dopo che ha finito
+    await new Promise((r) => setTimeout(r, 20000));
+    await deleteAllPods(env);
+  })().catch((e) => console.log("errore:", e.message)));
+  return new Response("ok");
 }
 
 /** Controllo periodico: rete di sicurezza se l'autodistruzione del pod non è riuscita. */
@@ -217,8 +396,7 @@ async function watchdog(env) {
   if (!gone && !tooOld) return;
   await deleteAllPods(env);
   await clearSession(env, session);
-  const reason = tooOld ? "durata massima raggiunta" : "inattività o chiusura dalla pagina";
-  await say(env, session.chatId, `🧨 Sessione terminata (${reason}). Pod distrutto. ${costLine(session)}`);
+  await say(env, session.chatId, endMessage(session, tooOld ? "durata massima raggiunta" : "pod spento"));
 }
 
 // ---------------- RunPod ----------------
@@ -245,8 +423,8 @@ function items(data) {
   throw new Error("RunPod: formato di risposta inatteso");
 }
 
-async function cheapestOptions(env) {
-  const minVram = Number(env.MIN_VRAM_GB || 24);
+/** Combinazioni (GPU × numero) in UE con abbastanza memoria: meno GPU prima, poi più economiche. */
+async function gpuOptions(env, minVram) {
   const [dcs, gpus] = await Promise.all([
     runpod(env, "/catalog/datacenters"),
     runpod(env, "/catalog/gpus?cloud=SECURE&include=AVAILABILITY&product=POD"),
@@ -258,38 +436,48 @@ async function cheapestOptions(env) {
   );
   const options = [];
   for (const gpu of items(gpus)) {
-    const price = gpu.price?.secure;
-    if (!gpu.secure || price == null || (gpu.memory || 0) < minVram) continue;
+    const unit = gpu.price?.secure;
+    if (!gpu.secure || unit == null || !gpu.memory) continue;
+    const count = GPU_COUNTS.find((n) => gpu.memory * n >= minVram);
+    if (!count) continue;
     const free = (gpu.dataCenters || [])
       .filter((dc) => eu.has(dc.id) && AVAILABLE.has(String(dc.availability || "").toUpperCase()))
       .map((dc) => dc.id);
-    if (free.length) options.push({ price, gpu: gpu.id, dcs: free });
+    if (free.length) options.push({ price: Math.round(unit * count * 100) / 100, gpu: gpu.id, count, dcs: free });
   }
-  return options.sort((a, b) => a.price - b.price);
+  // Prima le soluzioni con meno GPU (dividere il modello tra più schede lo rallenta), poi il prezzo
+  return options.sort((a, b) => a.count - b.count || a.price - b.price);
 }
 
-async function createPod(env, secret) {
-  const options = await cheapestOptions(env);
-  if (!options.length) throw new Error(`Nessuna GPU Secure Cloud in Europa con almeno ${env.MIN_VRAM_GB || 24} GB libera ora. Riprova tra poco.`);
+async function createPod(env, secret, spec, notifyUrl) {
+  const cap = Number(env.MAX_HOURLY_USD || 40);
+  const options = (await gpuOptions(env, spec.minVram)).filter((o) => o.price <= cap);
+  if (!options.length) throw new Error(`Nessuna GPU in Europa con ${spec.minVram} GB libera ora. Riprova tra poco.`);
 
+  let lastError;
   for (const opt of options) {
+    const args = [`--max-model-len ${spec.context}`];
+    if (opt.count > 1) args.push(`--tensor-parallel-size ${opt.count}`);
+    if (env.VLLM_EXTRA_ARGS) args.push(env.VLLM_EXTRA_ARGS);
     const body = {
       name: POD_NAME,
       cloud: "SECURE",
       dataCenterIds: opt.dcs,
       image: "vllm/vllm-openai:latest",
-      gpu: { id: opt.gpu, count: 1 },
-      disk: 60,
+      gpu: { id: opt.gpu, count: opt.count },
+      disk: spec.disk,
       ports: ["8000/http"],
       env: {
         SESSION_SECRET: secret,
         ALLOWED_ORIGIN: new URL(env.WEB_URL).origin,
+        NOTIFY_URL: notifyUrl,
         SERVER_URL: env.SERVER_URL,
         SERVER_SHA256: env.SERVER_SHA256,
-        MODEL: env.MODEL || "huihui-ai/Qwen2.5-7B-Instruct-abliterated-v2",
-        VLLM_ARGS: env.VLLM_ARGS || "--max-model-len 8192",
+        MODEL: spec.model,
+        VLLM_ARGS: args.join(" "),
         IDLE_MINUTES: String(env.IDLE_MINUTES || 20),
         MAX_HOURS: String(env.MAX_HOURS || 4),
+        LOAD_TIMEOUT_MINUTES: String(spec.loadMinutes),
       },
       entrypoint: ["bash", "-c"],
       cmd: [BOOT],
@@ -298,11 +486,12 @@ async function createPod(env, secret) {
       const pod = await runpod(env, "/pods", { method: "POST", body: JSON.stringify(body) });
       return { id: pod.id, ...opt };
     } catch (e) {
-      if (e.status === 400 && /no longer any instances/i.test(e.body || "")) continue;   // esaurita: provo la prossima
+      // GPU esaurita nel frattempo o combinazione non disponibile: provo la prossima
+      if (e.status === 400 || e.status === 409 || e.status === 503) { lastError = e; continue; }
       throw e;
     }
   }
-  throw new Error("Tutte le GPU candidate si sono esaurite durante la creazione. Riprova tra poco.");
+  throw new Error(`Nessuna delle GPU candidate è disponibile in questo momento. Riprova tra poco.${lastError ? `\n(${lastError.message.slice(0, 200)})` : ""}`);
 }
 
 const getPod = (env, id) => runpod(env, `/pods/${id}`);
@@ -320,9 +509,27 @@ function randomB64(n) {
   return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
+function b64d(text) {
+  const s = atob(text.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((text.length + 3) % 4));
+  return Uint8Array.from(s, (c) => c.charCodeAt(0));
+}
+
+async function hmacHex(secretB64, message) {
+  const key = await crypto.subtle.importKey("raw", b64d(secretB64), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message)));
+  return [...sig].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function safeEqual(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
 function escapeHtml(s) {
   return String(s).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
 }
 
 // Esportate per i test
-export const _test = { onUpdate, watchdog, cheapestOptions, BOOT };
+export const _test = { onUpdate, watchdog, gpuOptions, modelSpec, BOOT, PROTOCOL };

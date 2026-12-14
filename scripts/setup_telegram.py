@@ -38,13 +38,14 @@ call(
     "setWebhook",
     url=worker_url,
     secret_token=secret,
-    allowed_updates=["message"],
+    allowed_updates=["message", "callback_query"],
     drop_pending_updates=True,
 )
 call("setMyCommands", commands=[
-    {"command": "start", "description": "Accende una GPU privata e manda il link"},
+    {"command": "start", "description": "Scegli il modello e accendi una GPU privata"},
     {"command": "stop", "description": "Distrugge subito il pod"},
     {"command": "status", "description": "Stato e costo della sessione"},
+    {"command": "modelli", "description": "Elenco dei modelli preimpostati"},
 ])
 info = call("getWebhookInfo")
 print(f"✔ Webhook impostato su {info['url']}")

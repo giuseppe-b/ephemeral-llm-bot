@@ -175,6 +175,7 @@ async function getStatus() {
 // ---------- interfaccia: avvio ----------
 
 const t0 = Date.now();
+let modelName = "";
 let clock = null;
 
 function fmt(seconds) {
@@ -226,6 +227,7 @@ async function boot() {
         if (!st.claimed) throw endedError();
         await importKeys();
       }
+      if (st.model) modelName = st.model;
       if (st.state === "ready") break;
       setStep("model");
     }
@@ -238,7 +240,7 @@ async function boot() {
   $("chat").hidden = false;
   $("end").hidden = false;
   $("dot").className = "dot ok";
-  $("meta").textContent = "cifrato · chiave temporanea";
+  $("meta").textContent = modelName ? `${modelName} · cifrato` : "cifrato · chiave temporanea";
   $("input").focus();
 }
 
@@ -255,8 +257,53 @@ function inline(s) {
     .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1<em>$2</em>");
 }
 
+// Formule LaTeX: $$…$$, \[…\], \(…\), $…$ (il codice tra backtick viene lasciato com'è)
+const MATH = /(`+)[\s\S]*?\1|\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|\$(?=[^\s$])([^$\n`]+?)(?<=[^\s\\])\$(?!\d)/g;
+
+function renderMath(tex, display) {
+  if (window.katex) {
+    try {
+      return window.katex.renderToString(tex, { displayMode: display, throwOnError: false, trust: false, output: "htmlAndMathml" });
+    } catch { /* formula non valida: la mostro come testo */ }
+  }
+  const code = `<code class="tex">${escapeHtml(tex)}</code>`;
+  return display ? `<div class="math-block">${code}</div>` : code;
+}
+
+/** Sostituisce le formule con segnaposto prima del markdown, così l'escape non le rovina. */
+function extractMath(src, formulas) {
+  const parts = src.split(/(^\s*```[\s\S]*?^\s*```\s*$)/m);   // i blocchi di codice restano intatti
+  return parts.map((part, i) => (i % 2 ? part : part.replace(MATH, (m, ticks, d1, d2, i1, i2) => {
+    if (ticks) return m;
+    const display = d1 !== undefined || d2 !== undefined;
+    formulas.push(renderMath((d1 ?? d2 ?? i1 ?? i2).trim(), display));
+    return display ? `\n\n\u0000${formulas.length - 1}\u0000\n\n` : `\u0000${formulas.length - 1}\u0000`;
+  }))).join("");
+}
+
+/** Separa il "ragionamento" dei modelli che pensano (<think>…</think>) dalla risposta. */
+function splitThinking(text) {
+  const open = text.indexOf("<think>");
+  const close = text.indexOf("</think>");
+  if (open === -1 && close === -1) return { thinking: null, answer: text };
+  const start = open === -1 ? 0 : open + 7;
+  if (close === -1) return { thinking: text.slice(start), answer: "", pending: true };
+  return { thinking: text.slice(start, close), answer: text.slice(close + 8) };
+}
+
+function render(text, streaming) {
+  const { thinking, answer, pending } = splitThinking(text);
+  let html = "";
+  if (thinking !== null && thinking.trim()) {
+    html += `<details class="think"${pending && streaming ? " open" : ""}><summary>${pending ? "Sta ragionando…" : "Ragionamento"}</summary>${markdown(thinking)}</details>`;
+  }
+  return html + markdown(answer.replace(/^\s+/, ""));
+}
+
 /** Markdown minimale e sicuro: tutto viene prima convertito in testo. */
-function markdown(src) {
+function markdown(text) {
+  const formulas = [];
+  const src = extractMath(text, formulas);
   const out = [];
   const lines = src.replace(/\r/g, "").split("\n");
   let para = [], list = null;
@@ -291,7 +338,9 @@ function markdown(src) {
     else { flushList(); para.push(line); }
   }
   flushPara(); flushList();
-  return out.join("");
+  return out.join("")
+    .replace(/<p>\u0000(\d+)\u0000<\/p>/g, (_, n) => formulas[n])
+    .replace(/\u0000(\d+)\u0000/g, (_, n) => formulas[n]);
 }
 
 function addMessage(role, text) {
@@ -346,14 +395,14 @@ async function send(text) {
   const render = () => {
     if (pending) return;
     pending = true;
-    requestAnimationFrame(() => { body.innerHTML = markdown(answer); pending = false; scrollDown(false); });
+    requestAnimationFrame(() => { body.innerHTML = render(answer, true); pending = false; scrollDown(false); });
   };
 
   try {
     const r = await fetch(`${session.base}/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(await seal({ messages: convo, max_tokens: 2048, temperature: 0.7 })),
+      body: JSON.stringify(await seal({ messages: convo, temperature: 0.7 })),
       signal: controller.signal,
     });
     if (r.status === 403) throw new SessionError("Sessione non valida", "Il pod ha rifiutato il messaggio. Scrivi /stop e poi /start al bot.");
@@ -386,10 +435,12 @@ async function send(text) {
   } finally {
     controller = null;
     el.classList.remove("thinking", "streaming");
-    body.innerHTML = markdown(answer);
+    body.innerHTML = render(answer, false);
     setBusy(false);
   }
-  if (answer) convo.push({ role: "assistant", content: answer });
+  // Il ragionamento non viene rimandato al modello: occuperebbe contesto inutilmente
+  const reply = splitThinking(answer).answer.trim() || answer;
+  if (answer) convo.push({ role: "assistant", content: reply });
   else convo.pop();   // niente risposta: tolgo la domanda per non sbilanciare la conversazione
 }
 

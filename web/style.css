@@ -184,3 +184,25 @@ main { flex: 1; display: flex; flex-direction: column; min-height: 0; }
   .brand { flex: 1; }
   .msg.user .body { max-width: 92%; }
 }
+
+/* Ragionamento dei modelli che "pensano" */
+.think {
+  margin: 0 0 1em;
+  border-left: 2px solid var(--line);
+  padding: 2px 0 2px 14px;
+  color: var(--muted);
+  font-size: .93em;
+}
+.think summary {
+  cursor: pointer; list-style: none;
+  font: 12px/1.6 var(--mono); letter-spacing: .04em; color: var(--muted);
+}
+.think summary::-webkit-details-marker { display: none; }
+.think summary::before { content: "▸ "; }
+.think[open] summary::before { content: "▾ "; }
+.think[open] summary { margin-bottom: .5em; }
+
+/* Formule */
+.katex { font-size: 1.08em; }
+.katex-display, .math-block { margin: .4em 0 1em; overflow-x: auto; overflow-y: hidden; padding: 2px 0; }
+code.tex { color: var(--accent); }

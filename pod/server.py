@@ -117,7 +117,7 @@ def open_request(body: dict) -> dict | None:
 @app.get("/status")
 async def status():
     state = "ready" if st.ready else "loading"
-    return {"state": state, "claimed": st.sid is not None}
+    return {"state": state, "claimed": st.sid is not None, "model": MODEL.split("/")[-1]}
 
 
 @app.post("/handshake")
@@ -170,11 +170,13 @@ async def chat(request: Request):
     payload = {
         "model": "local",
         "messages": msg["messages"],
-        "max_tokens": int(msg.get("max_tokens", 2048)),
         "temperature": float(msg.get("temperature", 0.7)),
         "stream": True,
         "stream_options": {"include_usage": True},
     }
+    # Senza max_tokens vLLM può usare tutto il contesto rimasto libero
+    if msg.get("max_tokens"):
+        payload["max_tokens"] = int(msg["max_tokens"])
 
     async def events():
         st.last_activity = time.time()
@@ -184,7 +186,7 @@ async def chat(request: Request):
             async with httpx.AsyncClient(timeout=None) as client:
                 async with client.stream("POST", f"{VLLM_URL}/v1/chat/completions", json=payload) as r:
                     if r.status_code != 200:
-                        yield f"data: {encrypt({'error': f'modello: HTTP {r.status_code}'})}\n\n"
+                        yield f"data: {encrypt({'error': await model_error(r)})}\n\n"
                         return
                     async for line in r.aiter_lines():
                         if not line.startswith("data: ") or line == "data: [DONE]":
@@ -211,6 +213,18 @@ async def chat(request: Request):
     )
 
 
+async def model_error(r: httpx.Response) -> str:
+    """Messaggio d'errore leggibile di vLLM (es. conversazione oltre il contesto)."""
+    try:
+        detail = json.loads(await r.aread())
+        detail = detail.get("message") or (detail.get("error") or {}).get("message") or ""
+    except (ValueError, AttributeError):
+        detail = ""
+    if r.status_code == 400 and ("context" in detail or "maximum" in detail or "too long" in detail):
+        return "La conversazione ha superato il contesto del modello: termina la sessione o ricarica la pagina per ripartire."
+    return f"modello: HTTP {r.status_code} {detail[:200]}".strip()
+
+
 @app.post("/end")
 async def end(request: Request):
     msg = open_request(await request.json())
@@ -220,9 +234,27 @@ async def end(request: Request):
     return {"d": encrypt({"ok": True})}
 
 
+async def notify_bot(reason: str) -> None:
+    """Avvisa il bot che la sessione è finita, così su Telegram arrivano subito durata e costo.
+
+    Il messaggio è firmato con il segreto di sessione: il bot lo accetta solo dal suo pod.
+    """
+    url, pod_id = os.environ.get("NOTIFY_URL"), os.environ.get("RUNPOD_POD_ID", "")
+    if not url:
+        return
+    signature = mac(PROTOCOL, b"|ended|", pod_id.encode(), b"|", reason.encode()).hex()
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            r = await client.post(url, json={"pod": pod_id, "reason": reason, "mac": signature})
+            print(f"  avviso al bot -> {r.status_code}", flush=True)
+    except httpx.HTTPError as e:
+        print(f"  avviso al bot fallito: {type(e).__name__}", flush=True)
+
+
 async def self_destruct(reason: str) -> None:
     """Elimina il pod tramite la chiave API che RunPod inietta in ogni pod."""
     print(f"autodistruzione: {reason}", flush=True)
+    await notify_bot(reason)
     key, pod_id = os.environ.get("RUNPOD_API_KEY"), os.environ.get("RUNPOD_POD_ID")
     if key and pod_id:
         headers = {"Authorization": f"Bearer {key}"}
