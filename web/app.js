@@ -392,7 +392,8 @@ async function send(text) {
   controller = new AbortController();
   setBusy(true);
   let answer = "", pending = false;
-  const render = () => {
+  // Ridisegna al massimo una volta per fotogramma (non chiamarla "render": nasconderebbe quella vera)
+  const redraw = () => {
     if (pending) return;
     pending = true;
     requestAnimationFrame(() => { body.innerHTML = render(answer, true); pending = false; scrollDown(false); });
@@ -421,7 +422,7 @@ async function send(text) {
         for (const line of event.split("\n")) {
           if (!line.startsWith("data: ")) continue;
           const m = await unseal(line.slice(6));
-          if (m.t) { el.classList.remove("thinking"); el.classList.add("streaming"); answer += m.t; render(); }
+          if (m.t) { el.classList.remove("thinking"); el.classList.add("streaming"); answer += m.t; redraw(); }
           if (m.error) setInfo(el, m.error, true);
           if (m.done && m.tokens && m.elapsed) setInfo(el, `${m.tokens} token · ${(m.tokens / m.elapsed).toFixed(0)} token/s`);
         }
