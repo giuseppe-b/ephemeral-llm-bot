@@ -39,6 +39,10 @@ The model must see plaintext to compute. On RunPod you therefore trust the host 
 
 Session keys are ephemeral: someone who records the traffic and later obtains the link still cannot decrypt it.
 
+## Who can use the bot
+
+Only you. Telegram bots are always publicly searchable, so anyone can find the bot and send it messages, but the Worker obeys a single Telegram user ID (`TELEGRAM_USER_ID`, stored as a Cloudflare secret, never in this repository). Messages and button presses from anyone else are silently ignored: no reply, no pod, no cost. The Worker also rejects any request that does not carry the webhook secret, so knowing its URL is not enough to impersonate Telegram.
+
 ## Layout
 
 | Path | What |
