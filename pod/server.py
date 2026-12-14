@@ -311,16 +311,18 @@ async def supervisor(vllm: subprocess.Popen | None) -> None:
 
 
 VLLM_TAIL: collections.deque[str] = collections.deque(maxlen=200)
-ERROR_HINT = re.compile(r"(Error|Exception|error:|not supported|CUDA out of memory)")
+EXCEPTION = re.compile(r"[\w.]*(?:Error|Exception): .*|CUDA out of memory.*")
+# Errori "di facciata" di vLLM: dicono solo di guardare la causa vera più sopra
+GENERIC = re.compile(r"Engine core initialization failed|see root cause above", re.I)
 
 
 def vllm_error() -> str:
-    """Ultima riga d'errore significativa stampata da vLLM (per l'avviso su Telegram)."""
-    lines = [line for line in VLLM_TAIL if ERROR_HINT.search(line)]
-    if not lines:
-        return ""
-    line = re.sub(r"^\(?[A-Za-z]*\s*pid=\d+\)?\s*", "", lines[-1]).strip()
-    return line[-300:]
+    """Causa dell'errore di vLLM (per l'avviso su Telegram): l'ultima eccezione specifica,
+    saltando quelle generiche che rimandano alla causa "above"."""
+    found = [m.group(0).strip() for line in VLLM_TAIL if (m := EXCEPTION.search(line))]
+    specific = [e for e in found if not GENERIC.search(e)]
+    pick = specific or found
+    return pick[-1][:300] if pick else ""
 
 
 def _pump(stream) -> None:

@@ -282,7 +282,8 @@ def test_vllm_crash_reason_reaches_bot():
     )
     crash = (f'"{sys.executable}" -c "import sys,time; time.sleep(1); '
              "print('INFO avvio'); print('(EngineCore pid=42) ValueError: Model architectures "
-             "[FooForCausalLM] are not supported'); sys.exit(1)\"")
+             "[FooForCausalLM] are not supported'); print('    raise ValueError('); "
+             "print('RuntimeError: Engine core initialization failed. See root cause above. Failed core proc(s): {}'); sys.exit(1)\"")
     try:
         wait_for(f"http://127.0.0.1:{port}/health")
         run_server_until_exit({
