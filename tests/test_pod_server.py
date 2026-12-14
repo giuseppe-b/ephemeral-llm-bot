@@ -1,0 +1,193 @@
+"""Test del protocollo cifrato del server del pod, con un finto vLLM.
+
+Esegui con:  python -m pytest tests
+"""
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import httpx
+import pytest
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+ROOT = Path(__file__).resolve().parent.parent
+PROTOCOL = b"ephemeral-llm/v1"
+
+
+def b64e(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def b64d(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def wait_for(url: str) -> None:
+    for _ in range(100):
+        try:
+            httpx.get(url, timeout=1)
+            return
+        except httpx.HTTPError:
+            time.sleep(0.1)
+    raise TimeoutError(url)
+
+
+@pytest.fixture()
+def pod():
+    """Avvia finto vLLM + server del pod; restituisce (url, segreto)."""
+    secret = secrets.token_bytes(32)
+    vllm_port, pod_port = free_port(), free_port()
+    mock = subprocess.Popen([sys.executable, str(ROOT / "tests" / "mock_vllm.py"), str(vllm_port)])
+    env = {
+        **os.environ,
+        "SESSION_SECRET": b64e(secret),
+        "VLLM_URL": f"http://127.0.0.1:{vllm_port}",
+        "SPAWN_VLLM": "0",
+        "PORT": str(pod_port),
+        "RUNPOD_API_KEY": "",
+    }
+    server = subprocess.Popen([sys.executable, str(ROOT / "pod" / "server.py")], env=env)
+    url = f"http://127.0.0.1:{pod_port}"
+    try:
+        wait_for(f"http://127.0.0.1:{vllm_port}/health")
+        wait_for(f"{url}/status")
+        for _ in range(100):
+            if httpx.get(f"{url}/status").json()["state"] == "ready":
+                break
+            time.sleep(0.2)
+        yield url, secret
+    finally:
+        server.kill()
+        mock.kill()
+
+
+class Client:
+    """Riproduce in Python quello che fa il browser."""
+
+    def __init__(self, url: str, secret: bytes):
+        self.url, self.secret, self.seq = url, secret, 0
+
+    def mac(self, *parts: bytes) -> bytes:
+        return hmac.new(self.secret, b"".join(parts), hashlib.sha256).digest()
+
+    def handshake(self) -> httpx.Response:
+        priv = ec.generate_private_key(ec.SECP256R1())
+        pub = priv.public_key().public_bytes(
+            serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint
+        )
+        r = httpx.post(f"{self.url}/handshake", json={
+            "pub": b64e(pub), "mac": b64e(self.mac(PROTOCOL, b"|client|", pub)),
+        })
+        if r.status_code != 200:
+            return r
+        body = r.json()
+        server_pub = b64d(body["pub"])
+        transcript = pub + server_pub
+        expected = self.mac(PROTOCOL, b"|server|", transcript, body["sid"].encode())
+        assert hmac.compare_digest(b64d(body["mac"]), expected), "server non autentico"
+        peer = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), server_pub)
+        okm = HKDF(hashes.SHA256(), 64, hashlib.sha256(transcript).digest(), PROTOCOL).derive(
+            priv.exchange(ec.ECDH(), peer)
+        )
+        self.sid = body["sid"]
+        self.k_out, self.k_in = AESGCM(okm[:32]), AESGCM(okm[32:])
+        return r
+
+    def seal(self, obj: dict, seq: int | None = None) -> dict:
+        if seq is None:
+            self.seq += 1
+            seq = self.seq
+        iv = secrets.token_bytes(12)
+        ct = self.k_out.encrypt(iv, json.dumps({**obj, "seq": seq}).encode(), self.sid.encode() + b"|c2s")
+        return {"sid": self.sid, "d": b64e(iv + ct)}
+
+    def unseal(self, blob: str) -> dict:
+        raw = b64d(blob)
+        return json.loads(self.k_in.decrypt(raw[:12], raw[12:], self.sid.encode() + b"|s2c"))
+
+    def chat(self, body: dict) -> list[dict]:
+        events = []
+        with httpx.stream("POST", f"{self.url}/chat", json=body, timeout=30) as r:
+            assert r.status_code == 200, r.read()
+            for line in r.iter_lines():
+                if line.startswith("data: "):
+                    events.append(self.unseal(line[6:]))
+        return events
+
+
+def test_status_not_claimed(pod):
+    url, _ = pod
+    assert httpx.get(f"{url}/status").json() == {"state": "ready", "claimed": False}
+
+
+def test_wrong_secret_rejected(pod):
+    url, _ = pod
+    r = Client(url, secrets.token_bytes(32)).handshake()
+    assert r.status_code == 403
+    assert httpx.get(f"{url}/status").json()["claimed"] is False
+
+
+def test_full_conversation(pod):
+    url, secret = pod
+    c = Client(url, secret)
+    assert c.handshake().status_code == 200
+    events = c.chat(c.seal({"messages": [{"role": "user", "content": "ciao mondo"}]}))
+    text = "".join(e.get("t", "") for e in events)
+    assert text == "Eco: ciao mondo"
+    assert events[-1]["done"] is True and events[-1]["tokens"] == 3
+
+
+def test_link_is_single_use(pod):
+    url, secret = pod
+    assert Client(url, secret).handshake().status_code == 200
+    # Chi ha lo stesso link (es. Telegram) non può più entrare
+    assert Client(url, secret).handshake().status_code == 409
+
+
+def test_replay_rejected(pod):
+    url, secret = pod
+    c = Client(url, secret)
+    c.handshake()
+    body = c.seal({"messages": [{"role": "user", "content": "uno"}]})
+    c.chat(body)
+    assert httpx.post(f"{url}/chat", json=body).status_code == 403
+
+
+def test_tampered_message_rejected(pod):
+    url, secret = pod
+    c = Client(url, secret)
+    c.handshake()
+    body = c.seal({"messages": [{"role": "user", "content": "uno"}]})
+    raw = bytearray(b64d(body["d"]))
+    raw[-1] ^= 1
+    body["d"] = b64e(bytes(raw))
+    assert httpx.post(f"{url}/chat", json=body).status_code == 403
+
+
+def test_traffic_is_opaque(pod):
+    """Sul filo non deve comparire il testo in chiaro."""
+    url, secret = pod
+    c = Client(url, secret)
+    c.handshake()
+    body = c.seal({"messages": [{"role": "user", "content": "segretissimo"}]})
+    assert "segretissimo" not in json.dumps(body)
+    with httpx.stream("POST", f"{url}/chat", json=body) as r:
+        assert "segretissimo" not in r.read().decode()

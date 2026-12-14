@@ -8,5 +8,9 @@ version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = ["requests", "openai", "python-dotenv"]
 
+[project.optional-dependencies]
+pod = ["fastapi", "uvicorn", "httpx", "cryptography"]
+dev = ["pytest", "fastapi", "uvicorn", "httpx", "cryptography"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
