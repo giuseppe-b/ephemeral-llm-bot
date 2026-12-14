@@ -71,6 +71,7 @@ Scrivi qualsiasi cosa al bot: finché `TELEGRAM_USER_ID` è vuoto, risponde solo
 - `/start`: scegli un modello dai pulsanti, oppure scrivi `/start utente/modello` per uno qualsiasi di Hugging Face (formato safetensors). Il bot legge la dimensione del modello, sceglie la GPU europea adatta (anche più GPU per i modelli grandi), ti mostra **costo orario e tempo di avvio** e aspetta che tu prema **Avvia**.
 - Arriva poi il messaggio con il pulsante **Apri la chat privata**. La pagina mostra l'avanzamento e si collega da sola quando il modello è pronto.
 - A fine sessione (Termina, inattività, `/stop`) il bot ti scrive **motivo, durata e costo stimato**.
+  Poi verifica su RunPod che il pod sia davvero eliminato e aggiorna il messaggio con **✅ Pod eliminato**. Se RunPod non lo conferma, riprova ogni 10 minuti; dopo 3 tentativi ti manda un **⚠️ allarme** con l'ID del pod da eliminare a mano.
 - `/status`: stato del pod e costo stimato.
 - `/modelli`: elenco dei preset.
 - `/stop`: distrugge subito il pod e cancella il messaggio con il link.

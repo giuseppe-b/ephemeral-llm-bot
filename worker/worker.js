@@ -318,7 +318,7 @@ async function stopSession(env, chatId) {
     await say(env, chatId, "Nessun pod attivo.");
     return;
   }
-  await say(env, chatId, endMessage(session, "/stop"));
+  await endAndConfirm(env, chatId, endMessage(session, "/stop"), deleted);
 }
 
 async function status(env, chatId) {
@@ -358,10 +358,73 @@ function costLine(session) {
   return `Durata ${duration} · costo stimato ${((ms / 3600000) * session.price).toFixed(2)} $`;
 }
 
+/** Riepilogo di fine sessione, calcolato una volta sola (durata e costo restano fermi). */
 function endMessage(session, reason) {
-  const lines = [`🧨 <b>Sessione terminata</b> (${escapeHtml(reason)})`, "Pod distrutto, nulla è stato conservato."];
-  if (session) lines.push("", `${escapeHtml(session.model || "")} · ${escapeHtml(session.gpu)}`, costLine(session));
+  const lines = [`🧨 <b>Sessione terminata</b> (${escapeHtml(reason)})`];
+  if (session) lines.push(`${escapeHtml(session.model || "")} · ${escapeHtml(session.gpu)}`, costLine(session));
   return lines.join("\n");
+}
+
+const CONFIRM = {
+  pending: "⏳ Verifico su RunPod che il pod sia stato eliminato…",
+  ok: "✅ <b>Pod eliminato</b>, verificato su RunPod. Nulla è stato conservato.",
+  retry: "⏳ RunPod non conferma ancora l'eliminazione: ho rinnovato la richiesta e ricontrollo ogni 10 minuti.",
+};
+const MAX_ATTEMPTS = 3;   // dopo 3 controlli periodici falliti (~30 min) arriva l'allarme
+
+const isGone = (pod) => !pod || pod.status === "TERMINATED";
+
+async function podsStillAlive(env, ids) {
+  const alive = [];
+  for (const id of ids) if (!isGone(await getPod(env, id))) alive.push(id);
+  return alive;
+}
+
+/**
+ * Manda il riepilogo e verifica davvero l'eliminazione: interroga RunPod finché i pod
+ * risultano eliminati, poi modifica il messaggio con la conferma. Se non succede entro
+ * pochi secondi, il controllo periodico continua a riprovare (vedi watchdog).
+ */
+async function endAndConfirm(env, chatId, summary, podIds) {
+  const sent = await say(env, chatId, `${summary}\n\n${CONFIRM.pending}`);
+  const interval = Number(env.VERIFY_INTERVAL_MS || 4000);
+  let alive = podIds;
+  for (let i = 0; i < 5 && alive.length; i++) {
+    await sleep(interval);
+    alive = await podsStillAlive(env, alive);
+  }
+  if (!alive.length) {
+    await edit(env, chatId, sent.message_id, `${summary}\n\n${CONFIRM.ok}`);
+    return;
+  }
+  for (const id of alive) await runpod(env, `/pods/${id}`, { method: "DELETE" });
+  await env.STATE.put("verify", JSON.stringify({ podIds: alive, chatId, messageId: sent.message_id, summary, attempts: 0 }));
+  await edit(env, chatId, sent.message_id, `${summary}\n\n${CONFIRM.retry}`);
+}
+
+/** Ripresa della verifica dal controllo periodico. */
+async function continueVerification(env) {
+  const v = await env.STATE.get("verify", "json");
+  if (!v) return;
+  const alive = await podsStillAlive(env, v.podIds);
+  if (!alive.length) {
+    await env.STATE.delete("verify");
+    await edit(env, v.chatId, v.messageId, `${v.summary}\n\n${CONFIRM.ok}`);
+    if (v.alerted) await say(env, v.chatId, "✅ Il pod che risultava ancora attivo ora è eliminato.");
+    return;
+  }
+  for (const id of alive) await runpod(env, `/pods/${id}`, { method: "DELETE" });
+  v.podIds = alive;
+  v.attempts += 1;
+  if (v.attempts >= MAX_ATTEMPTS && !v.alerted) {
+    v.alerted = true;
+    await say(env, v.chatId, [
+      "⚠️ <b>Attenzione: il pod risulta ancora attivo</b> dopo più tentativi di eliminazione, e potrebbe costare.",
+      ...alive.map((id) => `• <code>${escapeHtml(id)}</code>`),
+      "Eliminalo a mano da console.runpod.io → Pods. Io continuo a riprovare ogni 10 minuti.",
+    ].join("\n"));
+  }
+  await env.STATE.put("verify", JSON.stringify(v));
 }
 
 /** Avviso firmato dal pod quando la sessione finisce (inattività, Termina, errori). */
@@ -376,17 +439,18 @@ async function podEnded(request, env, ctx) {
   if (!safeEqual(expected, String(body.mac || ""))) return new Response("", { status: 403 });
 
   ctx.waitUntil((async () => {
+    const summary = endMessage(session, body.reason);
     await clearSession(env, session);
-    await say(env, session.chatId, endMessage(session, body.reason));
-    // Il pod si elimina da solo; questo è solo per sicurezza, dopo che ha finito
-    await new Promise((r) => setTimeout(r, 20000));
-    await deleteAllPods(env);
+    // Il pod si sta eliminando da solo: chiedo comunque l'eliminazione e poi verifico
+    const ids = await deleteAllPods(env);
+    await endAndConfirm(env, session.chatId, summary, [...new Set([session.podId, ...ids])]);
   })().catch((e) => console.log("errore:", e.message)));
   return new Response("ok");
 }
 
 /** Controllo periodico: rete di sicurezza se l'autodistruzione del pod non è riuscita. */
 async function watchdog(env) {
+  await continueVerification(env);
   const session = await getSession(env);
   if (!session) return;
   const pod = await getPod(env, session.podId);
@@ -394,9 +458,10 @@ async function watchdog(env) {
   const gone = !pod || GONE.has(pod.status);
 
   if (!gone && !tooOld) return;
-  await deleteAllPods(env);
+  const summary = endMessage(session, tooOld ? "durata massima raggiunta" : "pod spento");
+  const ids = await deleteAllPods(env);
   await clearSession(env, session);
-  await say(env, session.chatId, endMessage(session, tooOld ? "durata massima raggiunta" : "pod spento"));
+  await endAndConfirm(env, session.chatId, summary, [...new Set([session.podId, ...ids])]);
 }
 
 // ---------------- RunPod ----------------
@@ -504,6 +569,8 @@ async function deleteAllPods(env) {
 
 // ---------------- utilità ----------------
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 function randomB64(n) {
   const bytes = crypto.getRandomValues(new Uint8Array(n));
   return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -532,4 +599,4 @@ function escapeHtml(s) {
 }
 
 // Esportate per i test
-export const _test = { onUpdate, watchdog, gpuOptions, modelSpec, BOOT, PROTOCOL };
+export const _test = { onUpdate, watchdog, gpuOptions, modelSpec, BOOT, PROTOCOL, MAX_ATTEMPTS };

@@ -78,7 +78,7 @@ globalThis.fetch = async (url, init = {}) => {
   const m = path.match(/^\/pods\/([^/]+)$/);
   if (m) {
     const pod = pods[m[1]];
-    if (method === "DELETE") { if (pod) pod.status = "TERMINATED"; return json({}); }
+    if (method === "DELETE") { if (pod && !pod.stuck) pod.status = "TERMINATED"; return json({}); }
     return pod ? json(pod) : new Response("", { status: 404 });
   }
   return new Response("non mockato: " + url, { status: 500 });
@@ -90,6 +90,7 @@ const baseEnv = {
   STATE: KV, TELEGRAM_BOT_TOKEN: "t", TELEGRAM_WEBHOOK_SECRET: "hook", TELEGRAM_USER_ID: String(ME),
   RUNPOD_API_KEY: "r", WEB_URL: "https://example.github.io/ephemeral-llm-bot/",
   SERVER_URL: "https://raw.example/server.py", SERVER_SHA256: "abc", IDLE_MINUTES: "20", MAX_HOURS: "4",
+  VERIFY_INTERVAL_MS: "5",
 };
 const msg = (text, from = ME) => ({ update_id: 1, message: { message_id: 1, text, from: { id: from }, chat: { id: from, type: "private" } } });
 const send = (text, from, env = baseEnv) => _test.onUpdate(msg(text, from), env, ORIGIN);
@@ -207,6 +208,8 @@ await until(() => tgCalls.some((c) => c.method === "sendMessage"));
 const endText = tgCalls.find((c) => c.method === "sendMessage")?.body.text || "";
 check("avviso firmato → messaggio con motivo, durata e costo", okEnd.status === 200 && endText.includes("inattività")
   && endText.includes("Durata") && endText.includes("costo stimato") && endText.includes("Qwen2.5 7B"));
+await until(() => lastEdit()?.body.text.includes("Pod eliminato"));
+check("…poi verifica su RunPod e conferma l'eliminazione", lastEdit()?.body.text.includes("verificato su RunPod") && lastEdit().body.text.includes("inattività"));
 check("…e cancella il link e la sessione", tgCalls.some((c) => c.method === "deleteMessage" && c.body.message_id === s1.linkMsgId) && !kv.has("session"));
 
 reset();
@@ -241,6 +244,31 @@ await KV.put("session", JSON.stringify(s3));
 tgCalls = [];
 await _test.watchdog(baseEnv);
 check("watchdog: oltre MAX_HOURS → distrugge", pods[s3.podId].status === "TERMINATED" && lastText().includes("durata massima") && lastText().includes("5 h"));
+
+// ---------- test: pod che non si lascia eliminare ----------
+reset();
+await startPreset();
+const s4 = await KV.get("session", "json");
+pods[s4.podId].stuck = true;
+tgCalls = [];
+await send("/stop");
+check("/stop con pod testardo → niente falsa conferma, si riprova", !lastText().includes("✅")
+  && lastText().includes("non conferma ancora") && kv.has("verify"));
+const attemptsBefore = tgCalls.length;
+for (let i = 0; i < _test.MAX_ATTEMPTS - 1; i++) await _test.watchdog(baseEnv);
+check("nei primi controlli periodici nessun allarme", !tgCalls.slice(attemptsBefore).some((c) => c.body.text?.includes("ancora attivo")));
+await _test.watchdog(baseEnv);
+const alarm = tgCalls.find((c) => c.method === "sendMessage" && c.body.text.includes("ancora attivo"));
+check(`dopo ${_test.MAX_ATTEMPTS} controlli → allarme con l'ID del pod`, alarm && alarm.body.text.includes(s4.podId));
+tgCalls = [];
+await _test.watchdog(baseEnv);
+check("l'allarme non viene ripetuto", !tgCalls.some((c) => c.body.text?.includes("ancora attivo")));
+pods[s4.podId].stuck = false;
+await _test.watchdog(baseEnv);   // rinnova la cancellazione, che ora riesce
+await _test.watchdog(baseEnv);   // verifica e conferma
+check("quando finalmente sparisce → conferma e messaggio di sblocco", !kv.has("verify")
+  && tgCalls.some((c) => c.method === "editMessageText" && c.body.text.includes("✅ <b>Pod eliminato"))
+  && tgCalls.some((c) => c.body.text?.includes("ora è eliminato")));
 
 const failed = results.filter((r) => !r.ok).length;
 out.innerHTML += `\n${failed ? `<span class="ko">${failed} FALLITI</span>` : `<span class="ok">TUTTI OK (${results.length})</span>`}\n`;
