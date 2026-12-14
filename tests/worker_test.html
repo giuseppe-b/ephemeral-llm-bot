@@ -150,6 +150,11 @@ tgCalls = [];
 await _test.watchdog(baseEnv);
 check("watchdog: oltre MAX_HOURS → distrugge", pods.pod2.status === "TERMINATED" && tgCalls.some((c) => c.body.text?.includes("durata massima")));
 
+reset();
+await send("/start", ME, { ...baseEnv, WEB_URL: "", SERVER_SHA256: undefined });
+check("configurazione incompleta → elenca cosa manca, nessun pod", createAttempts.length === 0
+  && tgCalls[0].body.text.includes("WEB_URL") && tgCalls[0].body.text.includes("SERVER_SHA256"));
+
 const failed = results.filter((r) => !r.ok).length;
 out.innerHTML += `\n${failed ? `<span class="ko">${failed} FALLITI</span>` : `<span class="ok">TUTTI OK (${results.length})</span>`}\n`;
 window.__results = { total: results.length, failed };

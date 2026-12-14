@@ -100,7 +100,21 @@ async function getSession(env) {
   return (await env.STATE.get("session", "json")) || null;
 }
 
+function missingConfig(env) {
+  const missing = ["RUNPOD_API_KEY", "WEB_URL", "SERVER_URL", "SERVER_SHA256"].filter((k) => !env[k]);
+  for (const k of ["WEB_URL", "SERVER_URL"]) {
+    if (env[k] && !/^https:\/\/\S+$/.test(env[k])) missing.push(`${k} (deve iniziare con https://)`);
+  }
+  if (!env.STATE) missing.push("binding KV STATE");
+  return missing;
+}
+
 async function startSession(env, chatId) {
+  const missing = missingConfig(env);
+  if (missing.length) {
+    await say(env, chatId, `⚙️ Configurazione incompleta del Worker. Mancano:\n${missing.map((m) => `• <code>${escapeHtml(m)}</code>`).join("\n")}`);
+    return;
+  }
   const existing = await getSession(env);
   if (existing) {
     const pod = await getPod(env, existing.podId);
