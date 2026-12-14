@@ -14,6 +14,7 @@ import requests
 from dotenv import load_dotenv
 
 load_dotenv()
+sys.stdout.reconfigure(encoding="utf-8")  # console di Windows
 
 if len(sys.argv) != 2 or not sys.argv[1].startswith("https://"):
     raise SystemExit(__doc__)

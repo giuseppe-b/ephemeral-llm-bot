@@ -10,8 +10,11 @@ Va rieseguito (e le variabili aggiornate) ogni volta che pod/server.py cambia.
 import hashlib
 import re
 import subprocess
+import sys
 
 import requests
+
+sys.stdout.reconfigure(encoding="utf-8")  # console di Windows
 
 
 def git(*args: str) -> bytes:
